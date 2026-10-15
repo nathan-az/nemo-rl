@@ -60,8 +60,9 @@ dependencies = [
   # Keep the base range compatible with backend-specific pins while selecting 5.12.1
   # for the base and compatible backend environments in uv.lock.
   # Ceiling raised to 5.15.1 for the Automodel `main` bump (Automodel main pins
-  # transformers==5.15.1); the non-automodel extras still select 5.12.1.
-  "transformers>=5.5.0,<=5.15.1",
+  # transformers==5.15.1), then to <5.20 for vLLM main (needs >=5.16.1; the vllm extra pins 5.19.0).
+  # The automodel extra keeps 5.15.1 and the other extras still select 5.12.1.
+  "transformers>=5.5.0,<5.20",
   "num2words>=0.5.14",                                                                                                       # for SmolVLM
   "timm",
   "open-clip-torch>=3.2.0",
@@ -158,10 +159,14 @@ automodel = [
   "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
 ]
 vllm = [
-  # ABI of the vLLM 0.29.0 cu130 wheels.
+  # ABI of the vLLM main @ ec317a46 cu130 wheels (torch 2.13.0). ec317a46 is the last main commit on
+  # torch 2.13 (vllm#52183 moved main to 2.14) and already pins vllm-flash-attention b273a026, which has
+  # the SM90 FA4 SplitKV fix (FA #198) and the SM90 hdim>256 forward race fix (FA #203) that hit
+  # Gemma-4's head_dim 512 layers. No release has them yet (v0.31.0 pins 9cd61de).
   "torch==2.13.0",
   "torchvision==0.28.0",
-  "transformers==5.12.1",
+  # vLLM main requires transformers>=5.16.1,<5.20; 5.19.0 is what its CI tests (requirements/test/cuda.txt).
+  "transformers==5.19.0",
   "tilelang==0.1.12; sys_platform == 'linux' and (platform_machine == 'x86_64' or platform_machine == 'aarch64')",
   "cuda-python",
   "deep_gemm @ git+https://github.com/deepseek-ai/DeepGEMM.git@67fc64863d43521080bf2005e6528d0fceee9510",
@@ -169,14 +174,25 @@ vllm = [
   # sudo apt-get update
   # sudo apt-get install libibverbs-dev
   "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
-  # PyPI publishes the default cu130 wheels for both supported architectures.
-  # https://github.com/vllm-project/vllm/releases/tag/v0.29.0
-  "vllm==0.29.0",
+  # Per-commit wheels from vLLM's CI (https://wheels.vllm.ai/<commit>/vllm/), default cu130 variant.
+  "vllm @ https://wheels.vllm.ai/ec317a4618c60c1a6edaa3ac8b9758d18ca0244c/vllm-0.32.0rc1.dev103%2Bgec317a461-cp38-abi3-manylinux_2_28_x86_64.whl ; platform_machine == 'x86_64'",
+  "vllm @ https://wheels.vllm.ai/ec317a4618c60c1a6edaa3ac8b9758d18ca0244c/vllm-0.32.0rc1.dev103%2Bgec317a461-cp38-abi3-manylinux_2_28_aarch64.whl ; platform_machine == 'aarch64'",
   "num2words>=0.5.14",
-  "flashinfer-python==0.6.18",
-  "flashinfer-cubin==0.6.18",
-  "flashinfer-jit-cache==0.6.18",
-  "nvidia-cutlass-dsl[cu13]==4.6.2",
+  "flashinfer-python==0.7.0.post1",
+  "flashinfer-cubin==0.7.0.post1",
+  # Sourced per platform by URL for this extra (see [tool.uv.sources]).
+  "flashinfer-jit-cache==0.7.0.post1",
+  # Direct so that [tool.uv.sources] routes them to the flashinfer-cu130 index (sources only
+  # apply to direct dependencies); the meta wheel pins these per-arch wheels exactly.
+  "flashinfer-jit-cache-sm80==0.7.0.post1",
+  "flashinfer-jit-cache-sm89==0.7.0.post1",
+  "flashinfer-jit-cache-sm90a==0.7.0.post1",
+  "flashinfer-jit-cache-sm100a==0.7.0.post1",
+  "flashinfer-jit-cache-sm103a==0.7.0.post1",
+  "flashinfer-jit-cache-sm120f==0.7.0.post1",
+  "flashinfer-jit-cache-sm110a==0.7.0.post1 ; platform_machine == 'aarch64'",
+  "flashinfer-jit-cache-sm121a==0.7.0.post1 ; platform_machine == 'aarch64'",
+  "nvidia-cutlass-dsl[cu13]==4.8.0",
 ]
 sglang = [
   # sglang-miles (3003d70f) and sglang-kernel 0.4.5 are built against torch 2.11;
@@ -370,7 +386,25 @@ flash_mla = { git = "https://github.com/deepseek-ai/FlashMLA", rev = "b7643bd545
 nvidia-modelopt = { git = "https://github.com/NVIDIA/Model-Optimizer", rev = "43fd41a58d52c4e6e5dec1d1ff5989ecc737ae1a" }
 nvidia-resiliency-ext = { git = "https://github.com/NVIDIA/nvidia-resiliency-ext.git", tag = "v0.6.0" }
 flashinfer-cubin = { index = "flashinfer" }
-flashinfer-jit-cache = { index = "flashinfer-cu130" }
+# flashinfer-jit-cache 0.7 is a meta wheel whose dependencies differ per platform (aarch64 adds
+# sm110a/sm121a). uv assumes one metadata per version, so the vllm extra takes each platform's wheel
+# by URL; the URL in the requirement itself would be overridden by a package-wide source.
+flashinfer-jit-cache = [
+  { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.0.post1/flashinfer_jit_cache-0.7.0.post1+cu130-cp39-abi3-manylinux_2_28_x86_64.whl", marker = "platform_machine == 'x86_64'", extra = "vllm" },
+  { url = "https://github.com/flashinfer-ai/flashinfer/releases/download/v0.7.0.post1/flashinfer_jit_cache-0.7.0.post1+cu130-cp39-abi3-manylinux_2_28_aarch64.whl", marker = "platform_machine == 'aarch64'", extra = "vllm" },
+  { index = "flashinfer-cu130", extra = "sglang" },
+  { index = "flashinfer-cu130", extra = "mcore" },
+]
+# flashinfer >= 0.7 splits the JIT cache into per-arch wheels that the meta package pins exactly
+# (+cu130 local versions); they are only on the same explicit index (listed directly in the vllm extra).
+flashinfer-jit-cache-sm80 = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm89 = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm90a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm100a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm103a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm120f = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm110a = { index = "flashinfer-cu130" }
+flashinfer-jit-cache-sm121a = { index = "flashinfer-cu130" }
 
 [tool.uv.workspace]
 members = [
@@ -462,6 +496,10 @@ override-dependencies = [
   # ships aarch64 wheels, so this is a choice, not a wheel-availability limit.
   "instanttensor>=0.1.9; platform_machine == 'x86_64'",
   "llguidance>=1.7.0,<1.8.0",
+  # vLLM main needs mcp>=2 and the vLLM worker venv also carries nemo_gym, which caps mcp<2.
+  # nemo_gym imports mcp only in mcp_auto_exposure (Gym-owned MCP resources servers, which run in
+  # their own Gym venvs resolved from Gym's pyproject), never in the vLLM worker.
+  "mcp>=2.0.0,<3",
   # Override setuptools range in other dependencies to address CVE GHSA-58pv-8j8x-9vj2
   "setuptools>=80.10.2",
   "deep_ep @ git+https://github.com/deepseek-ai/DeepEP.git@17cfb817bccec3a9c247013360cc550c2bac441e",
