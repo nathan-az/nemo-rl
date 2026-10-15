@@ -903,7 +903,11 @@ class VllmAsyncGenerationWorkerImpl(
 
         from fastapi import Request
         from fastapi.responses import JSONResponse, StreamingResponse
-        from vllm.entrypoints.chat_utils import load_chat_template
+        try:
+            # vLLM main (post-0.31) moved the chat utilities to vllm.renderers.
+            from vllm.renderers.chat_utils import load_chat_template
+        except ImportError:
+            from vllm.entrypoints.chat_utils import load_chat_template
         from vllm.entrypoints.openai.chat_completion.protocol import (
             ChatCompletionRequest,
             ChatCompletionResponse,
