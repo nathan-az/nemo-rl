@@ -23,7 +23,7 @@ import warnings
 from collections import OrderedDict, defaultdict
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass, replace
-from typing import Any, Iterable, Iterator, Optional, TypeVar, cast
+from typing import Any, Callable, Iterable, Iterator, Optional, TypeVar, cast
 
 log = logging.getLogger(__name__)
 
@@ -91,6 +91,7 @@ from nemo_rl.models.generation.megatron.megatron_worker import (
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
+    parse_refit_param_filter,
 )
 from nemo_rl.models.generation.vllm.quantization.nvfp4_pertoken_config import (
     NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS,
@@ -3928,6 +3929,30 @@ class MegatronPolicyWorkerImpl(
             self.zmq_socket.setsockopt(zmq.SNDTIMEO, NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS)
             self.zmq_socket.setsockopt(zmq.RCVTIMEO, NVFP4_PERTOKEN_ZMQ_TIMEOUT_MS)
 
+    def _refit_param_predicate(self) -> Callable[[str], bool]:
+        """Return whether an exported HF weight belongs in the refit stream."""
+        generation_cfg = self.cfg.get("generation")
+        param_filter = (
+            parse_refit_param_filter(generation_cfg)
+            if generation_cfg is not None and generation_cfg["backend"] == "vllm"
+            else None
+        )
+        if param_filter is None:
+            return lambda name: True
+        include = (
+            re.compile(param_filter.include_regex)
+            if param_filter.include_regex is not None
+            else None
+        )
+        exclude = (
+            re.compile(param_filter.exclude_regex)
+            if param_filter.exclude_regex is not None
+            else None
+        )
+        return lambda name: (include is None or include.search(name) is not None) and (
+            exclude is None or exclude.search(name) is None
+        )
+
     def _iter_params_with_optional_kv_scales(
         self,
         kv_scales: Optional[dict[str, float]] = None,
@@ -3970,10 +3995,15 @@ class MegatronPolicyWorkerImpl(
             conversion_tasks=conversion_tasks,
         )
 
+        # prepare_refit_info and every transport iterate here, so the refit
+        # metadata and the streamed weights apply the same filter.
+        keep_param = self._refit_param_predicate()
+
         # Yield the original parameters first, MXFP8-quantizing on the trainer
         # when pre-quantized refit is enabled for the parameter.
         for name, tensor in base_iter:
-            yield from self._maybe_prequantize_param(name, tensor)
+            if keep_param(name):
+                yield from self._maybe_prequantize_param(name, tensor)
             del tensor
 
         if include_draft and self.draft_model is not None:

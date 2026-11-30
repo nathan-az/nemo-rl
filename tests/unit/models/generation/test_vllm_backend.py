@@ -902,6 +902,40 @@ def test_refresh_hpc_modules_after_layerwise_reload(monkeypatch):
     hpc_module.process_weights_after_loading.assert_called_once_with(model)
 
 
+@pytest.mark.vllm
+def test_partial_refit_processes_only_loaded_modules():
+    from vllm.model_executor.layers.quantization.base_config import (
+        QuantizeMethodBase,
+    )
+
+    from nemo_rl.models.generation.vllm import vllm_backend
+
+    model = torch.nn.Module()
+    for name in ("q_proj", "experts"):
+        module = torch.nn.Linear(2, 2)
+        module.quant_method = MagicMock(spec=QuantizeMethodBase)
+        model.add_module(name, module)
+    model.norm = torch.nn.LayerNorm(2)
+    model.norm.process_weights_after_loading = MagicMock()
+
+    vllm_backend._process_modules_after_partial_refit(
+        model, {"q_proj.weight", "norm.weight"}, set()
+    )
+
+    model.q_proj.quant_method.process_weights_after_loading.assert_called_once_with(
+        model.q_proj
+    )
+    model.experts.quant_method.process_weights_after_loading.assert_not_called()
+    model.norm.process_weights_after_loading.assert_called_once_with()
+
+    with pytest.raises(RuntimeError, match="layerwise reload"):
+        vllm_backend._process_modules_after_partial_refit(
+            model, {"experts.weight"}, {id(model.experts)}
+        )
+    with pytest.raises(RuntimeError, match="unknown modules"):
+        vllm_backend._process_modules_after_partial_refit(model, {"gone.weight"}, set())
+
+
 class _DeferredReloadLayer(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()

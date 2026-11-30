@@ -286,6 +286,46 @@ def test_fp8_export_payload_survives_for_non_megatron_backends() -> None:
     assert not isinstance(megatron_forwarded, list)
 
 
+@pytest.mark.parametrize(
+    ("param_filter", "expected"),
+    [
+        (None, ["a.q_proj.weight", "a.router.weight", "b.o_proj.weight"]),
+        (
+            {"include_regex": r"\.(q|o)_proj\.weight$"},
+            ["a.q_proj.weight", "b.o_proj.weight"],
+        ),
+        ({"exclude_regex": r"\.router\."}, ["a.q_proj.weight", "b.o_proj.weight"]),
+        (
+            {"include_regex": r"_proj\.weight$", "exclude_regex": r"^b\."},
+            ["a.q_proj.weight"],
+        ),
+    ],
+)
+def test_refit_param_filter_restricts_exported_weights(
+    param_filter: dict | None, expected: list[str]
+) -> None:
+    from nemo_rl.models.policy.workers.megatron_policy_worker import (
+        MegatronPolicyWorkerImpl,
+    )
+
+    names = ["a.q_proj.weight", "a.router.weight", "b.o_proj.weight"]
+    worker = object.__new__(MegatronPolicyWorkerImpl)
+    worker.model = object()
+    worker.draft_model = None
+    worker.refit_conversion_tasks = []
+    worker.megatron_bridge = SimpleNamespace(
+        export_hf_weights=MagicMock(
+            return_value=iter((name, torch.zeros(1)) for name in names)
+        )
+    )
+    worker._maybe_prequantize_param = lambda name, tensor: [(name, tensor)]
+    worker.cfg = {"generation": {"backend": "vllm", "refit_param_filter": param_filter}}
+
+    exported = [name for name, _ in worker._iter_params_with_optional_kv_scales()]
+
+    assert exported == expected
+
+
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
 def test_local_hf_shards_follow_bridge_specs(dtype: torch.dtype) -> None:
     from megatron.bridge.models.conversion.param_mapping import LocalHFParamSpec

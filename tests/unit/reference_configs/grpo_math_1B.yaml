@@ -468,6 +468,9 @@ policy:
     # mcore for native refit.
     # Non-colocated vLLM also supports vllm_s3_sparse, vllm_zmq_sparse, and nixl.
     refit_transport: null
+    # Partial refit (Megatron policy, refit_transport=null, real vLLM weights): stream only the
+    # weights matching include_regex and not exclude_regex; vLLM keeps the rest as loaded.
+    refit_param_filter: null
     lora_refit_mode: native
     worker_extension_cls_fqn: null
     # Keep real-quant export tensors on CPU by default. Set false only for
