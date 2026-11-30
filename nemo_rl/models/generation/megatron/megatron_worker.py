@@ -43,6 +43,7 @@ from megatron.core.inference.quantization.utils import (
 )
 from megatron.core.inference.sampling_params import SamplingParams
 from megatron.core.inference.utils import set_decode_expert_padding
+from megatron.core.models.gpt import GPTModel
 from megatron.core.models.gpt.gpt_layer_specs import (
     get_gpt_layer_with_inference_spec,
 )
@@ -627,11 +628,11 @@ class MegatronGenerationMixin:
                     mcore_generation_config["mamba_inference_conv_states_dtype"]
                 )
 
-        # flashinfer's fused-RoPE kernel only dispatches fp16/bf16 q/k.
-        use_flashinfer_fused_rope = model_config.params_dtype in (
-            torch.float16,
-            torch.bfloat16,
-        )
+        # flashinfer's fused-RoPE kernel only dispatches fp16/bf16 q/k, and only
+        # GPTModel computes the rotary cos/sin tensor that path consumes.
+        use_flashinfer_fused_rope = isinstance(
+            inference_model, GPTModel
+        ) and model_config.params_dtype in (torch.float16, torch.bfloat16)
         # Batch-invariant mode needs the policy's RoPE bits, and MCore rejects
         # an explicit True there.
         if getattr(model_config, "batch_invariant_mode", False):
