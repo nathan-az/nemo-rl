@@ -34,6 +34,7 @@ from nemo_automodel.components.distributed.context_parallel import (
     ContextParallelSharder,
 )
 from nemo_automodel.components.distributed.tensor_utils import to_local_if_dtensor
+from nemo_automodel.components.loss.linear_ce import FusedLinearCrossEntropy
 from torch import nn
 from torch.distributed.device_mesh import DeviceMesh
 from torch.distributed.tensor import DTensor
@@ -266,6 +267,141 @@ def extract_logits(
         return outputs.logits
 
 
+def forward_hidden_states(
+    model: nn.Module, model_batch: dict[str, Any]
+) -> tuple[torch.Tensor, nn.Module]:
+    """Run the model and return the final hidden states that feed the LM head.
+
+    A forward pre-hook on the output embedding captures its input and hands the
+    head a single position, so the ``[batch, seq, vocab]`` logits are never
+    built. The forward still runs through the root module, keeping FSDP's root
+    hooks and the CP context in effect.
+
+    Returns:
+        Tuple of (hidden_states ``[B, S_local, H]``, output embedding module).
+    """
+    lm_head = model.get_output_embeddings()
+    if lm_head is None:
+        raise NotImplementedError(
+            "policy.automodel_cfg.use_fused_linear_logprobs requires a model whose "
+            f"get_output_embeddings() returns its LM head; {type(model).__name__} "
+            "returns None."
+        )
+    captured: dict[str, torch.Tensor] = {}
+
+    def _capture(module: nn.Module, args: tuple[Any, ...]) -> tuple[Any, ...]:
+        captured["hidden_states"] = args[0]
+        return (args[0][:, -1:], *args[1:])
+
+    handle = lm_head.register_forward_pre_hook(_capture)
+    try:
+        model_forward(model, model_batch)
+    finally:
+        handle.remove()
+    if "hidden_states" not in captured:
+        raise RuntimeError(
+            "policy.automodel_cfg.use_fused_linear_logprobs requires the model to "
+            f"call its output embedding inside forward; {type(model).__name__} "
+            "did not."
+        )
+    return captured["hidden_states"], lm_head
+
+
+def _materialize_lm_head_weight(weight: torch.Tensor) -> torch.Tensor:
+    """Return a rank-local full LM-head weight with correct FSDP gradient semantics.
+
+    A plain tensor (e.g. a tied head that FSDP keeps unsharded between forward
+    and backward) is returned unchanged and FSDP reduces its gradient itself. A
+    still-sharded DTensor is gathered with Automodel's helper, which
+    reduce-scatters the gradient back into the local shard.
+    """
+    if not isinstance(weight, DTensor):
+        return weight
+    mesh = weight.device_mesh
+    if mesh.ndim != 1:
+        raise NotImplementedError(
+            "policy.automodel_cfg.use_fused_linear_logprobs requires a 1-D FSDP "
+            f"mesh for the LM head, got mesh dims {mesh.mesh_dim_names}."
+        )
+    return FusedLinearCrossEntropy.materialize_lm_weight(
+        weight, grad_reduce_group=mesh.get_group()
+    )
+
+
+def _final_logit_softcap(model: nn.Module) -> Optional[float]:
+    """Return the model's final logit soft-cap, or None when it has none."""
+    config = model.config
+    if hasattr(config, "get_text_config"):
+        config = config.get_text_config()
+    return getattr(config, "final_logit_softcapping", None)
+
+
+def fused_linear_next_token_logprobs(
+    hidden_states: torch.Tensor,
+    lm_head: nn.Module,
+    input_ids: torch.Tensor,
+    *,
+    cp_sharder: Optional[ContextParallelSharder],
+    softcap: Optional[float],
+) -> torch.Tensor:
+    """Next-token logprobs from final hidden states via cut-cross-entropy.
+
+    Matches ``log_softmax(softcap(hidden @ W.T))`` gathered at the next token,
+    the quantity the logits path computes at temperature 1.0 without top-k/top-p
+    filtering, without materializing the logits.
+
+    Args:
+        hidden_states: Rank-local final hidden states, ``[B, S_local, H]``.
+        lm_head: Output embedding module (its weight is ``[V, H]``).
+        input_ids: Canonical token IDs, ``[B, S]``. Under CP these are the
+            unsharded ids; the sharder maps targets into the local layout.
+        cp_sharder: Sharder for this forward, or None without CP.
+        softcap: Final logit soft-cap, or None.
+
+    Returns:
+        Canonical-order float32 logprobs, ``[B, S - 1]``.
+    """
+    # cut-cross-entropy is optional and not a NeMo-RL dependency; setup checks it is installed.
+    from cut_cross_entropy import linear_cross_entropy
+
+    # Shift on the canonical sequence: a CP rank's local last token is not the global one.
+    targets = input_ids.roll(shifts=-1, dims=1)
+    if cp_sharder is not None:
+        targets = cp_sharder.shard_token_tensor(targets, seq_dim=1, fill=0)
+
+    # Match the dtype the logits path runs the head in (autocast may leave hidden
+    # states in fp32); CCE's backward also requires bf16/fp16.
+    compute_dtype = (
+        torch.get_autocast_dtype("cuda")
+        if torch.is_autocast_enabled("cuda")
+        else hidden_states.dtype
+    )
+    if compute_dtype not in (torch.bfloat16, torch.float16):
+        raise NotImplementedError(
+            "policy.automodel_cfg.use_fused_linear_logprobs requires bf16/fp16 "
+            f"compute, got {compute_dtype}."
+        )
+    hidden_states = hidden_states.to(compute_dtype)
+    weight = _materialize_lm_head_weight(lm_head.weight).to(compute_dtype)
+
+    batch_size, local_seq_len, hidden_size = hidden_states.shape
+    # cce_exact: no gradient filtering and fp32 gradient accumulation; the default
+    # "cce" preset accumulates the hidden-state gradient in bf16 (~10% error).
+    neg_ce = -linear_cross_entropy(
+        hidden_states.reshape(-1, hidden_size),
+        weight,
+        targets.reshape(-1).to(hidden_states.device),
+        softcap=softcap or None,
+        reduction="none",
+        shift=False,
+        impl="cce_exact",
+    )
+    logprobs = neg_ce.view(batch_size, local_seq_len).float()
+    if cp_sharder is not None:
+        logprobs = cp_sharder.gather_token_tensor(logprobs, seq_dim=1, trim=True)
+    return logprobs[:, : input_ids.shape[1] - 1]
+
+
 def need_temperature_scaling(
     sampling_params: Optional[TrainingSamplingParams],
 ) -> bool:
@@ -373,6 +509,21 @@ def forward_with_post_processing_fn(
         raise RuntimeError(
             "ContextParallelSharder is required when context_parallel_size > 1"
         )
+    if (
+        isinstance(post_processing_fn, (LossPostProcessor, LogprobsPostProcessor))
+        and post_processing_fn.use_fused_linear_logprobs
+    ):
+        result, metrics = _forward_fused_linear_logprobs(
+            model,
+            prepared,
+            post_processing_fn,
+            processed_mb,
+            global_valid_seqs=global_valid_seqs,
+            global_valid_toks=global_valid_toks,
+            sequence_dim=sequence_dim,
+        )
+        return result, metrics, processed_mb
+
     # Model forward pass
     outputs = model_forward(model, prepared.model_batch)
 
@@ -393,6 +544,57 @@ def forward_with_post_processing_fn(
 
     del logits
     return result, metrics, processed_mb
+
+
+def _forward_fused_linear_logprobs(
+    model: nn.Module,
+    prepared: PreparedModelForward,
+    post_processing_fn: Union["LossPostProcessor", "LogprobsPostProcessor"],
+    processed_mb: ProcessedMicrobatch,
+    *,
+    global_valid_seqs: Optional[torch.Tensor],
+    global_valid_toks: Optional[torch.Tensor],
+    sequence_dim: int,
+) -> Tuple[Any, dict[str, Any]]:
+    """Run the forward and post-process logprobs computed without logits."""
+    data_dict = processed_mb.data_dict
+    processed_inputs = processed_mb.processed_inputs
+    cp_sharder = prepared.cp_sharder
+
+    hidden_states, lm_head = forward_hidden_states(model, prepared.model_batch)
+    next_token_logprobs = fused_linear_next_token_logprobs(
+        hidden_states,
+        lm_head,
+        data_dict["input_ids"]
+        if cp_sharder is not None
+        else processed_inputs.input_ids,
+        cp_sharder=cp_sharder,
+        softcap=_final_logit_softcap(model),
+    )
+    del hidden_states
+
+    if isinstance(post_processing_fn, LossPostProcessor):
+        return post_processing_fn(
+            logits=None,
+            data_dict=data_dict,
+            processed_inputs=processed_inputs,
+            global_valid_seqs=global_valid_seqs,
+            global_valid_toks=global_valid_toks,
+            cp_sharder=cp_sharder,
+            sequence_dim=sequence_dim,
+            next_token_logprobs=next_token_logprobs,
+        )
+    result = post_processing_fn(
+        logits=None,
+        data_dict=data_dict,
+        processed_inputs=processed_inputs,
+        original_batch_size=processed_mb.original_batch_size,
+        original_seq_len=processed_mb.original_seq_len,
+        cp_sharder=cp_sharder,
+        sequence_dim=sequence_dim,
+        next_token_logprobs=next_token_logprobs,
+    )
+    return result, {"logprobs": result}
 
 
 def post_process_logits(
@@ -679,6 +881,7 @@ class LossPostProcessor:
         sampling_params: Optional[TrainingSamplingParams] = None,
         draft_runtime: Optional[Any] = None,
         tp_mesh: Optional[DeviceMesh] = None,
+        use_fused_linear_logprobs: bool = False,
     ):
         """Initialize LossPostProcessor.
 
@@ -699,7 +902,19 @@ class LossPostProcessor:
             tp_mesh: Tensor-parallel mesh; its singleton group permits the
                 existing chunked vocabulary loss to handle unsharded logits.
                 Without one, the local-vocabulary loss stays unchunked.
+            use_fused_linear_logprobs: Whether the forward computes next-token
+                logprobs from hidden states instead of logits
+                (``policy.automodel_cfg.use_fused_linear_logprobs``).
         """
+        if use_fused_linear_logprobs and (
+            loss_fn.input_type != LossInputType.LOGPROB
+            or getattr(loss_fn, "score_centering", False)
+        ):
+            raise NotImplementedError(
+                "policy.automodel_cfg.use_fused_linear_logprobs requires a LOGPROB "
+                f"loss without score centering, got input_type={loss_fn.input_type} "
+                f"and score_centering={getattr(loss_fn, 'score_centering', False)}."
+            )
         self.loss_fn: LossFunction = loss_fn
         self.cfg: PolicyConfig = cfg
         self.cp_mesh = cp_mesh
@@ -709,6 +924,7 @@ class LossPostProcessor:
         self.sampling_params = sampling_params
         self.draft_runtime = draft_runtime
         self.tp_mesh = tp_mesh
+        self.use_fused_linear_logprobs = use_fused_linear_logprobs
         self._cp_gradient_fanout = (
             cp_size
             if cp_size > 1
@@ -728,7 +944,7 @@ class LossPostProcessor:
 
     def __call__(
         self,
-        logits: torch.Tensor,
+        logits: Optional[torch.Tensor],
         data_dict: BatchedDataDict[Any],
         processed_inputs: ProcessedInputs,
         global_valid_seqs: torch.Tensor,
@@ -736,11 +952,13 @@ class LossPostProcessor:
         *,
         cp_sharder: Optional[ContextParallelSharder],
         sequence_dim: int = 1,
+        next_token_logprobs: Optional[torch.Tensor] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Compute loss from logits.
 
         Args:
-            logits: Model output logits
+            logits: Model output logits, or None when ``next_token_logprobs``
+                is given.
             data_dict: Microbatch data
             processed_inputs: Processed inputs
             global_valid_seqs: Global valid sequence count
@@ -748,10 +966,20 @@ class LossPostProcessor:
             cp_sharder: Per-microbatch Automodel sequence-layout owner, or None
                 when context parallelism is inactive.
             sequence_dim: Sequence dimension
+            next_token_logprobs: Canonical ``[B, S - 1]`` logprobs from the
+                fused linear-CE forward; ``logits`` is then None.
 
         Returns:
             Tuple of (loss, metrics)
         """
+        if next_token_logprobs is not None:
+            return self.loss_fn(
+                data=data_dict,
+                global_valid_seqs=global_valid_seqs,
+                global_valid_toks=global_valid_toks,
+                next_token_logprobs=next_token_logprobs,
+            )
+
         # Under CP, ``logits`` is this rank's local shard while ``data_dict``
         # stays canonical; the sharder maps between the two.
         token_layout = cp_sharder
@@ -867,6 +1095,7 @@ class LogprobsPostProcessor:
         cfg: PolicyConfig,
         enable_seq_packing: bool = False,
         sampling_params: Optional[TrainingSamplingParams] = None,
+        use_fused_linear_logprobs: bool = False,
     ):
         """Initialize LogprobsPostProcessor.
 
@@ -874,15 +1103,19 @@ class LogprobsPostProcessor:
             cfg: Configuration dictionary
             enable_seq_packing: Whether sequence packing is enabled
             sampling_params: Sampling parameters
+            use_fused_linear_logprobs: Whether the forward computes next-token
+                logprobs from hidden states instead of logits
+                (``policy.automodel_cfg.use_fused_linear_logprobs``).
         """
         self.cfg = cfg
         self.enable_seq_packing = enable_seq_packing
         self.sampling_params = sampling_params
         self.logprob_chunk_size = cfg.get("logprob_chunk_size", None)
+        self.use_fused_linear_logprobs = use_fused_linear_logprobs
 
     def __call__(
         self,
-        logits: torch.Tensor,
+        logits: Optional[torch.Tensor],
         data_dict: BatchedDataDict[Any],
         processed_inputs: ProcessedInputs,
         original_batch_size: int,
@@ -890,11 +1123,13 @@ class LogprobsPostProcessor:
         *,
         cp_sharder: Optional[ContextParallelSharder],
         sequence_dim: int = 1,
+        next_token_logprobs: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """Compute token log probabilities from logits.
 
         Args:
-            logits: Model output logits
+            logits: Model output logits, or None when ``next_token_logprobs``
+                is given.
             data_dict: Microbatch data
             processed_inputs: Processed inputs
             original_batch_size: Original batch size before packing
@@ -902,6 +1137,8 @@ class LogprobsPostProcessor:
             cp_sharder: Per-microbatch Automodel sequence-layout owner, or None
                 when context parallelism is inactive.
             sequence_dim: Sequence dimension
+            next_token_logprobs: Canonical ``[B, S - 1]`` logprobs from the
+                fused linear-CE forward; ``logits`` is then None.
 
         Returns:
             Token log probabilities [batch_size, seq_length]. Filtering leaves
@@ -937,7 +1174,15 @@ class LogprobsPostProcessor:
             mask = data_dict["token_mask"] * data_dict["sample_mask"].unsqueeze(-1)
             return mask_filtered_logprobs_outside_tokens(token_logprobs, mask)
 
-        if cp_sharder is not None:
+        if next_token_logprobs is not None:
+            token_logprobs = next_token_logprobs
+            seq_len = (
+                data_dict["input_ids"].shape[1]
+                if cp_sharder is not None
+                else processed_inputs.seq_len
+            )
+            assert token_logprobs.shape[1] == seq_len - 1
+        elif cp_sharder is not None:
             # ``data_dict`` stays canonical under CP: ``_build_model_batch`` clones
             # the model-facing tensors so Automodel's in-place buffer sharding
             # cannot reach the loss-side ones. Shift and gather against that

@@ -12,8 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
 from contextlib import nullcontext
 from dataclasses import dataclass
+from types import ModuleType, SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -43,7 +45,9 @@ from nemo_rl.models.automodel.train import (
     apply_temperature_scaling,
     automodel_forward_backward,
     extract_logits,
+    forward_hidden_states,
     forward_with_post_processing_fn,
+    fused_linear_next_token_logprobs,
     model_forward,
     prepare_model_forward,
 )
@@ -2484,3 +2488,217 @@ class TestAggregateTrainingStatistics:
 
         # Verify global_loss is on CPU
         assert metrics["global_loss"].device == torch.device("cpu")
+
+
+# =====================
+# Test fused linear-CE logprobs (policy.automodel_cfg.use_fused_linear_logprobs)
+# =====================
+class _Fp32LMHead(torch.nn.Linear):
+    """bf16 LM head that projects in fp32, matching the fake CCE kernel's math."""
+
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return torch.nn.functional.linear(hidden_states.float(), self.weight.float())
+
+
+class _TinyCausalLM(torch.nn.Module):
+    def __init__(self, vocab_size: int = 17, hidden_size: int = 8, softcap=None):
+        super().__init__()
+        self.config = SimpleNamespace(final_logit_softcapping=softcap)
+        self.embed = torch.nn.Embedding(vocab_size, hidden_size, dtype=torch.bfloat16)
+        self.lm_head = _Fp32LMHead(
+            hidden_size, vocab_size, bias=False, dtype=torch.bfloat16
+        )
+
+    def get_output_embeddings(self) -> torch.nn.Module:
+        return self.lm_head
+
+    def forward(self, input_ids: torch.Tensor, **kwargs: Any) -> SimpleNamespace:
+        logits = self.lm_head(self.embed(input_ids))
+        softcap = self.config.final_logit_softcapping
+        if softcap:
+            logits = softcap * torch.tanh(logits / softcap)
+        return SimpleNamespace(logits=logits)
+
+
+def _fake_linear_cross_entropy(
+    e, c, targets, *, softcap, reduction, shift, impl
+) -> torch.Tensor:
+    """CPU stand-in for cut_cross_entropy.linear_cross_entropy."""
+    assert impl == "cce_exact"
+    assert reduction == "none"
+    assert shift is False
+    logits = torch.nn.functional.linear(e.float(), c.float())
+    if softcap:
+        logits = softcap * torch.tanh(logits / softcap)
+    return torch.nn.functional.cross_entropy(logits, targets, reduction="none")
+
+
+@pytest.fixture
+def fake_cut_cross_entropy():
+    module = ModuleType("cut_cross_entropy")
+    module.linear_cross_entropy = _fake_linear_cross_entropy
+    with patch.dict(sys.modules, {"cut_cross_entropy": module}):
+        yield
+
+
+def _tiny_microbatch(batch_size: int, seq_len: int, vocab_size: int):
+    input_ids = torch.randint(0, vocab_size, (batch_size, seq_len))
+    processed_inputs = ProcessedInputs(
+        input_ids=input_ids,
+        seq_len=seq_len,
+        attention_mask=None,
+        position_ids=None,
+        flash_attn_kwargs={},
+        vlm_kwargs={},
+    )
+    data_dict = BatchedDataDict(
+        {
+            "input_ids": input_ids,
+            "input_lengths": torch.tensor([seq_len, seq_len - 3]),
+            "sample_mask": torch.ones(batch_size, dtype=torch.bool),
+        }
+    )
+    return ProcessedMicrobatch(
+        data_dict=data_dict,
+        processed_inputs=processed_inputs,
+        original_batch_size=batch_size,
+        original_seq_len=seq_len,
+    )
+
+
+@pytest.mark.automodel
+class TestFusedLinearLogprobs:
+    def test_forward_hidden_states_feeds_lm_head_one_position(self):
+        model = _TinyCausalLM()
+        input_ids = torch.randint(0, 17, (2, 6))
+        lm_head_outputs = []
+        model.lm_head.register_forward_hook(
+            lambda module, args, output: lm_head_outputs.append(output)
+        )
+
+        hidden_states, lm_head = forward_hidden_states(model, {"input_ids": input_ids})
+
+        assert lm_head is model.lm_head
+        assert hidden_states.shape == (2, 6, 8)
+        assert lm_head_outputs[0].shape == (2, 1, 17)
+        assert not model.lm_head._forward_pre_hooks
+
+    def test_forward_hidden_states_rejects_model_without_lm_head_call(self):
+        model = _TinyCausalLM()
+        model.forward = lambda input_ids, **kwargs: model.embed(input_ids)
+
+        with pytest.raises(RuntimeError, match="call its output embedding"):
+            forward_hidden_states(model, {"input_ids": torch.zeros(1, 4).long()})
+        assert not model.lm_head._forward_pre_hooks
+
+    @pytest.mark.parametrize("softcap", [None, 5.0])
+    def test_fused_logprobs_match_logits_path(
+        self, fake_cut_cross_entropy, base_cfg, softcap
+    ):
+        torch.manual_seed(0)
+        model = _TinyCausalLM(softcap=softcap)
+        processed_mb = _tiny_microbatch(batch_size=2, seq_len=10, vocab_size=17)
+
+        expected, _, _ = forward_with_post_processing_fn(
+            model=model,
+            prepared=_prepare_cp1(model, processed_mb.processed_inputs),
+            post_processing_fn=LogprobsPostProcessor(cfg=base_cfg),
+            processed_mb=processed_mb,
+        )
+        result, metrics, _ = forward_with_post_processing_fn(
+            model=model,
+            prepared=_prepare_cp1(model, processed_mb.processed_inputs),
+            post_processing_fn=LogprobsPostProcessor(
+                cfg=base_cfg, use_fused_linear_logprobs=True
+            ),
+            processed_mb=processed_mb,
+        )
+
+        torch.testing.assert_close(result, expected)
+        assert metrics["logprobs"] is result
+
+    def test_fused_loss_receives_next_token_logprobs_with_gradient(
+        self, fake_cut_cross_entropy, base_cfg, mock_cp_mesh
+    ):
+        torch.manual_seed(0)
+        model = _TinyCausalLM()
+        processed_mb = _tiny_microbatch(batch_size=2, seq_len=10, vocab_size=17)
+        input_ids = processed_mb.processed_inputs.input_ids
+        with torch.no_grad():
+            logits = model(input_ids).logits
+        expected = (
+            torch.log_softmax(logits[:, :-1], dim=-1)
+            .gather(-1, input_ids[:, 1:].unsqueeze(-1))
+            .squeeze(-1)
+        )
+        loss_fn = MagicMock(
+            side_effect=lambda **kwargs: (kwargs["next_token_logprobs"].sum(), {})
+        )
+        loss_fn.input_type = LossInputType.LOGPROB
+        loss_fn.score_centering = False
+
+        loss, _, _ = forward_with_post_processing_fn(
+            model=model,
+            prepared=_prepare_cp1(model, processed_mb.processed_inputs),
+            post_processing_fn=LossPostProcessor(
+                loss_fn=loss_fn,
+                cfg=base_cfg,
+                cp_mesh=mock_cp_mesh,
+                cp_size=1,
+                dp_size=1,
+                use_fused_linear_logprobs=True,
+            ),
+            processed_mb=processed_mb,
+            global_valid_seqs=torch.tensor(2),
+            global_valid_toks=torch.tensor(18),
+        )
+        loss.backward()
+
+        call_kwargs = loss_fn.call_args.kwargs
+        assert "logits" not in call_kwargs
+        torch.testing.assert_close(call_kwargs["next_token_logprobs"], expected)
+        assert model.lm_head.weight.grad is not None
+        assert model.embed.weight.grad is not None
+
+    @pytest.mark.parametrize(
+        ("input_type", "score_centering"),
+        [(LossInputType.LOGIT, False), (LossInputType.LOGPROB, True)],
+    )
+    def test_loss_post_processor_rejects_unsupported_loss(
+        self, base_cfg, mock_cp_mesh, input_type, score_centering
+    ):
+        loss_fn = MagicMock()
+        loss_fn.input_type = input_type
+        loss_fn.score_centering = score_centering
+
+        with pytest.raises(NotImplementedError, match="use_fused_linear_logprobs"):
+            LossPostProcessor(
+                loss_fn=loss_fn,
+                cfg=base_cfg,
+                cp_mesh=mock_cp_mesh,
+                cp_size=1,
+                dp_size=1,
+                use_fused_linear_logprobs=True,
+            )
+
+    @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA not available")
+    def test_cce_exact_matches_logits_path_on_gpu(self):
+        pytest.importorskip("cut_cross_entropy")
+        torch.manual_seed(0)
+        model = _TinyCausalLM(vocab_size=512, hidden_size=64, softcap=30.0).cuda()
+        input_ids = torch.randint(0, 512, (2, 128), device="cuda")
+        with torch.no_grad():
+            logits = model(input_ids).logits
+            expected = (
+                torch.log_softmax(logits[:, :-1], dim=-1)
+                .gather(-1, input_ids[:, 1:].unsqueeze(-1))
+                .squeeze(-1)
+            )
+            hidden_states, lm_head = forward_hidden_states(
+                model, {"input_ids": input_ids}
+            )
+            result = fused_linear_next_token_logprobs(
+                hidden_states, lm_head, input_ids, cp_sharder=None, softcap=30.0
+            )
+
+        torch.testing.assert_close(result, expected, atol=1e-2, rtol=1e-2)

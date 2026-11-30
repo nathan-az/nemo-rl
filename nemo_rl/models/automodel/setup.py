@@ -45,6 +45,7 @@ from nemo_automodel.components.distributed.config import (
 from nemo_automodel.components.distributed.mesh import MeshContext, ParallelismSizes
 from nemo_automodel.components.distributed.pipelining.config import PipelineConfig
 from nemo_automodel.components.distributed.tensor_utils import get_cpu_state_dict
+from nemo_automodel.components.loss.linear_ce import HAVE_CUT_CROSS_ENTROPY
 from nemo_automodel.shared.parameter_names import canonical_parameter_fqn
 from safetensors import safe_open
 from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy
@@ -55,7 +56,10 @@ from transformers import (
     PreTrainedTokenizerBase,
 )
 
-from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
+from nemo_rl.algorithms.logits_sampling_utils import (
+    TrainingSamplingParams,
+    need_top_k_or_top_p_filtering,
+)
 from nemo_rl.data.chat_templates import COMMON_CHAT_TEMPLATES
 from nemo_rl.data.deepseek_v4_tokenizer import (
     get_deepseek_v4_tokenizer,
@@ -289,6 +293,52 @@ def get_tokenizer(
     return tokenizer if processor is None else processor
 
 
+def _validate_fused_linear_logprobs_config(
+    config: PolicyConfig | ValueConfig,
+    *,
+    dtype: torch.dtype,
+    enable_seq_packing: bool,
+    is_reward_model: bool,
+    sampling_params: Optional[TrainingSamplingParams],
+) -> None:
+    """Reject settings that ``automodel_cfg.use_fused_linear_logprobs`` cannot honor.
+
+    The fused path returns unfiltered temperature-1.0 next-token logprobs of the
+    LM head, so every setting that needs logits or a different head is rejected
+    here rather than silently ignored.
+    """
+    automodel_cfg = config["automodel_cfg"]
+    if not automodel_cfg.get("use_fused_linear_logprobs"):
+        return
+    unsupported = {
+        "reward models": is_reward_model,
+        "sequence packing": enable_seq_packing,
+        "tensor_parallel_size > 1": automodel_cfg["tensor_parallel_size"] > 1,
+        "pipeline_parallel_size > 1": automodel_cfg["pipeline_parallel_size"] > 1,
+        f"precision={config['precision']} (needs bfloat16 or float16)": dtype
+        not in (torch.bfloat16, torch.float16),
+        "generation temperature != 1.0": sampling_params is not None
+        and sampling_params.temperature != 1.0,
+        "top-k/top-p training-time filtering": need_top_k_or_top_p_filtering(
+            sampling_params
+        ),
+    }
+    enabled_unsupported = [name for name, on in unsupported.items() if on]
+    if enabled_unsupported:
+        raise ValueError(
+            "policy.automodel_cfg.use_fused_linear_logprobs=true does not support: "
+            f"{', '.join(enabled_unsupported)}. Disable these options or set "
+            "use_fused_linear_logprobs=false."
+        )
+    if not HAVE_CUT_CROSS_ENTROPY:
+        raise ImportError(
+            "policy.automodel_cfg.use_fused_linear_logprobs=true requires the "
+            "cut-cross-entropy package, which is not a NeMo-RL dependency. Install "
+            "it in the Automodel worker environment or set "
+            "use_fused_linear_logprobs=false."
+        )
+
+
 def validate_and_prepare_config(
     config: PolicyConfig | ValueConfig,
     processor: Optional[AutoProcessor],
@@ -374,6 +424,14 @@ def validate_and_prepare_config(
             )
         print(f"[Rank {rank}] Sequence packing is enabled for model {model_name}")
         print(f"[Rank {rank}] Using FlashAttention2 for sequence packing")
+
+    _validate_fused_linear_logprobs_config(
+        config,
+        dtype=dtype,
+        enable_seq_packing=enable_seq_packing,
+        is_reward_model=is_reward_model,
+        sampling_params=sampling_params,
+    )
 
     # Get HF config overrides
     hf_config_overrides = config.get("hf_config_overrides", {}) or {}

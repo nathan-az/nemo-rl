@@ -415,12 +415,34 @@ policy:
 
 **Notes:**
 
-- Only supported on the Megatron backend (`policy.megatron_cfg.enabled: true`).
+- These keys apply to the Megatron backend (`policy.megatron_cfg.enabled: true`). For the Automodel backend, see [Automodel Backend](#automodel-backend).
 - Context parallelism is not supported when fused linear logprobs are enabled.
 - Sequence packing is not supported with fused linear logprobs; set `policy.sequence_packing.enabled: false`. The fused forward rolls labels over the whole packed sequence and would mix tokens across packed-sequence boundaries.
 - Online EAGLE-3 draft training (`policy.draft.enabled: true`) is not supported with fused linear logprobs: draft distillation needs the full next-token logits for the teacher distribution, which the fused path never materializes.
 - Top-k/top-p training-time filtering is not supported with fused linear logprobs (set `policy.generation.top_k: null` and `policy.generation.top_p: 1.0`), because the fused path gathers logprobs from the unfiltered logits.
 - The `fused_linear_logprobs_chunk_size` parameter controls the trade-off between memory savings and compute throughput. The default value of 256 is a good starting point.
+
+#### Automodel Backend
+
+The Automodel backend has its own switch. It computes the logprobs with the [cut-cross-entropy](https://github.com/apple/ml-cross-entropy) kernel (`impl="cce_exact"`), which projects blocks of the vocabulary on the fly instead of chunking the sequence, so there is no chunk size to tune. The model's final logit soft-cap, if it has one, is applied inside the kernel.
+
+```yaml
+policy:
+  automodel_cfg:
+    enabled: true
+    use_fused_linear_logprobs: true
+```
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `policy.automodel_cfg.use_fused_linear_logprobs` | `false` | Compute next-token logprobs from the final hidden states with cut-cross-entropy, for training losses and for previous/reference-policy logprobs, without materializing `[batch_size, seq_length, vocab_size]` logits. |
+
+Notes:
+
+- Install the `cut-cross-entropy` package in the Automodel worker environment; it is not a NeMo-RL dependency. Setup fails if it is missing.
+- Supports losses that consume per-token logprobs (GRPO, PPO, SFT, DPO, MPO) and works with context parallelism.
+- Requires `policy.precision` `bfloat16` or `float16`, `tensor_parallel_size: 1` and `pipeline_parallel_size: 1`.
+- Sequence packing, online draft training, score centering, losses that need logits, a generation temperature other than 1.0, and top-k/top-p training-time filtering raise an error instead of falling back to the logits path.
 
 ## Loss
 For the optional correction based on the sampler's captured top-k distribution, see [Score Centering](score-centering.md).

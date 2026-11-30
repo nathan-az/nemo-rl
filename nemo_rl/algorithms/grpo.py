@@ -1086,7 +1086,8 @@ def setup(
     # Fused linear logprobs compute next-token logprobs directly from hidden states
     # (chunked over the sequence) and never materialize the full
     # [batch, seq_len, vocab_size] logit tensor, which significantly reduces peak
-    # memory. It is only available on the Megatron backend.
+    # memory. This flag covers the Megatron backend only; the Automodel worker
+    # validates and applies policy.automodel_cfg.use_fused_linear_logprobs itself.
     # Both megatron_cfg and use_fused_linear_logprobs are NotRequired, and many
     # configs (e.g. nemo_gym, modelopt, non-megatron) omit them -- use .get() with
     # a {} fallback to avoid a KeyError.

@@ -732,6 +732,9 @@ class AutomodelPolicyWorkerImpl(
             sampling_params=self.sampling_params,
             draft_runtime=draft_runtime,
             tp_mesh=self.tp_mesh,
+            use_fused_linear_logprobs=bool(
+                self.cfg["automodel_cfg"].get("use_fused_linear_logprobs")
+            ),
         )
 
     def _forward_backward(
@@ -1210,6 +1213,9 @@ class AutomodelPolicyWorkerImpl(
             cfg=self.cfg,
             enable_seq_packing=self.enable_seq_packing,
             sampling_params=self.sampling_params,
+            use_fused_linear_logprobs=bool(
+                self.cfg["automodel_cfg"].get("use_fused_linear_logprobs")
+            ),
         )
 
         if self.pipeline is not None:
