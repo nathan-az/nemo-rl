@@ -14,6 +14,7 @@
 import logging
 import os
 import random
+import re
 import socket
 import sys
 import time
@@ -76,7 +77,9 @@ class PY_EXECUTABLES:
     """Command each Ray actor launches under, one entry per uv extra combination.
 
     Every uv command below is rewritten to SYSTEM when NEMO_RL_PY_EXECUTABLES_SYSTEM
-    is set to 1, so callers never apply that check themselves.
+    is set to 1, and to a pre-built interpreter when NEMO_RL_PY_EXECUTABLE_BY_EXTRAS
+    names its extras (see py_executable_overrides), so callers never apply those
+    checks themselves.
     """
 
     SYSTEM = sys.executable
@@ -129,17 +132,80 @@ class PY_EXECUTABLES:
         for name in [n for n in vars(cls) if n.isupper()]:
             setattr(cls, name, cls.SYSTEM)
 
+    @classmethod
+    def _resolve_explicit_overrides(
+        cls, extras_by_name: dict[str, frozenset[str]]
+    ) -> None:
+        """Point constants at the pre-built interpreters named for their extras."""
+        overrides = py_executable_overrides()
+        for name, extras in extras_by_name.items():
+            if extras in overrides:
+                setattr(cls, name, overrides[extras])
 
+
+def _uv_command_extras(command: str) -> frozenset[str]:
+    """Return the ``--extra`` names of a ``uv run`` command."""
+    return frozenset(re.findall(r"--extra (\S+)", command))
+
+
+def py_executable_overrides() -> dict[frozenset[str], str]:
+    """Parse NEMO_RL_PY_EXECUTABLE_BY_EXTRAS into {extras set: interpreter path}.
+
+    For environments where ``uv run --locked`` cannot build the per-actor venvs
+    (for example a firewalled network that cannot reach the torch or FlashInfer
+    indexes). Unlike NEMO_RL_PY_EXECUTABLES_SYSTEM, which puts every actor on the
+    driver interpreter, this keeps extras with conflicting pins (automodel and
+    vllm pin different transformers versions) in separate pre-built interpreters.
+    It takes precedence over NEMO_RL_PY_EXECUTABLES_SYSTEM for the extras it names.
+
+    The value is ``;``-separated ``extras=path`` entries. ``extras`` is a
+    comma-separated, order-insensitive set of uv extras; an empty set is the base
+    environment::
+
+        NEMO_RL_PY_EXECUTABLE_BY_EXTRAS="=/venvs/base/bin/python;mcore=/venvs/mcore/bin/python;vllm,nemo_gym=/venvs/vllm/bin/python"
+
+    Raises:
+        ValueError: If an entry is malformed or names a nonexistent interpreter.
+    """
+    spec = os.environ.get("NEMO_RL_PY_EXECUTABLE_BY_EXTRAS", "").strip()
+    overrides: dict[frozenset[str], str] = {}
+    for entry in filter(None, (part.strip() for part in spec.split(";"))):
+        extras_str, sep, path = entry.partition("=")
+        path = path.strip()
+        if not sep or not path:
+            raise ValueError(
+                f"Malformed NEMO_RL_PY_EXECUTABLE_BY_EXTRAS entry {entry!r}: "
+                "expected 'extras=path'."
+            )
+        if not os.path.isfile(path):
+            raise ValueError(
+                "NEMO_RL_PY_EXECUTABLE_BY_EXTRAS names a nonexistent interpreter: "
+                f"{path!r}."
+            )
+        extras = frozenset(e.strip() for e in extras_str.split(",") if e.strip())
+        overrides[extras] = path
+    return overrides
+
+
+_PY_EXECUTABLE_EXTRAS = {
+    name: _uv_command_extras(value)
+    for name, value in vars(PY_EXECUTABLES).items()
+    if name.isupper() and name != "SYSTEM"
+}
 PY_EXECUTABLES._resolve_system_overrides()
+PY_EXECUTABLES._resolve_explicit_overrides(_PY_EXECUTABLE_EXTRAS)
 
 
 def uv_py_executable(extras: Sequence[str]) -> str:
     """py_executable of a uv-managed venv with the given extras (same shape as PY_EXECUTABLES.*).
 
-    Honors NEMO_RL_PY_EXECUTABLES_SYSTEM the same way the PY_EXECUTABLES constants do.
-    The check has to live here as well: _resolve_system_overrides rewrites the class
-    attributes, but this builds a fresh string, so the rewrite cannot reach it.
+    Honors NEMO_RL_PY_EXECUTABLE_BY_EXTRAS and NEMO_RL_PY_EXECUTABLES_SYSTEM the same
+    way the PY_EXECUTABLES constants do. The checks have to live here as well: the
+    resolvers rewrite the class attributes, but this builds a fresh string.
     """
+    override = py_executable_overrides().get(frozenset(extras))
+    if override is not None:
+        return override
     if os.environ.get("NEMO_RL_PY_EXECUTABLES_SYSTEM", "0") == "1":
         return PY_EXECUTABLES.SYSTEM
     extra_flags = "".join(f"--extra {extra} " for extra in extras)
