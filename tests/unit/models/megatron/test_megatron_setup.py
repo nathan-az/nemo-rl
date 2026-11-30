@@ -4822,8 +4822,87 @@ class TestSetupModelAndOptimizer:
         call_kwargs = mock_get_model.call_args[1]
         # Check that pre_wrap_hook is not empty when freeze_moe_router is True
         assert len(call_kwargs.get("pre_wrap_hook", [])) > 0
+        # Composed pre-wrap hooks feed each return value to the next hook.
+        (freeze_hook,) = [
+            hook
+            for hook in call_kwargs["pre_wrap_hook"]
+            if hook.__name__ == "freeze_moe_router"
+        ]
+        assert freeze_hook(mock_model) is mock_model
 
         assert result.param_sync_func == mock_model_chunk.start_param_sync
+
+
+@pytest.mark.mcore
+class TestBuildModel:
+    """Tests for build_model's provider / builder-backed ModelConfig dispatch."""
+
+    @staticmethod
+    def _megatron_cfg(model: Any) -> MagicMock:
+        megatron_cfg = MagicMock()
+        megatron_cfg.model = model
+        megatron_cfg.dist.use_torch_fsdp2 = False
+        megatron_cfg.optimizer.overlap_param_gather_with_optimizer_step = False
+        megatron_cfg.rng.data_parallel_random_init = False
+        return megatron_cfg
+
+    @patch("nemo_rl.models.megatron.setup.build_distributed_models")
+    @patch("nemo_rl.models.megatron.setup.get_model")
+    def test_provider_uses_get_model(self, mock_get_model, mock_build_distributed):
+        from nemo_rl.models.megatron.setup import build_model
+
+        megatron_cfg = self._megatron_cfg(MagicMock())
+        hook = MagicMock()
+        pg_collection = MagicMock()
+
+        result = build_model(
+            megatron_cfg,
+            pre_wrap_hook=[hook],
+            mixed_precision_wrapper=None,
+            pg_collection=pg_collection,
+            wrap_with_ddp=False,
+        )
+
+        assert result is mock_get_model.return_value
+        mock_build_distributed.assert_not_called()
+        args, kwargs = mock_get_model.call_args
+        assert args == (megatron_cfg.model, megatron_cfg.ddp)
+        assert kwargs["pre_wrap_hook"] == [hook]
+        assert kwargs["pg_collection"] is pg_collection
+        assert kwargs["wrap_with_ddp"] is False
+
+    @patch("nemo_rl.models.megatron.setup.build_distributed_models")
+    @patch("nemo_rl.models.megatron.setup.get_model")
+    def test_builder_config_replaces_registered_hooks(
+        self, mock_get_model, mock_build_distributed
+    ):
+        from nemo_rl.models.megatron import setup as setup_module
+
+        class FakeModelConfig:
+            def __init__(self) -> None:
+                self.pre_wrap_hooks = [MagicMock(name="stale_hook")]
+
+        model_cfg = FakeModelConfig()
+        megatron_cfg = self._megatron_cfg(model_cfg)
+        hook = MagicMock()
+        pg_collection = MagicMock()
+
+        with patch.object(setup_module, "ModelConfig", FakeModelConfig):
+            result = setup_module.build_model(
+                megatron_cfg,
+                pre_wrap_hook=[hook],
+                mixed_precision_wrapper=None,
+                pg_collection=pg_collection,
+                wrap_with_ddp=True,
+            )
+
+        assert result is mock_build_distributed.return_value
+        mock_get_model.assert_not_called()
+        assert model_cfg.pre_wrap_hooks == [hook]
+        args, kwargs = mock_build_distributed.call_args
+        assert args == (model_cfg, pg_collection)
+        assert kwargs["ddp_config"] is megatron_cfg.ddp
+        assert kwargs["wrap_with_ddp"] is True
 
 
 @pytest.mark.mcore
