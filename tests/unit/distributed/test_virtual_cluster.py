@@ -975,6 +975,61 @@ def test_actor_registry_honors_system_flag(use_system_executable):
         assert envs["nemo_rl.environments.nemo_gym.NemoGym"].startswith("uv run")
 
 
+_BY_EXTRAS_PROBE = """
+import json
+from nemo_rl.distributed.virtual_cluster import PY_EXECUTABLES, uv_py_executable
+print(json.dumps({
+    "mcore": PY_EXECUTABLES.MCORE,
+    "vllm_gym": PY_EXECUTABLES.VLLM_GYM,
+    "base": PY_EXECUTABLES.BASE,
+    "dynamic_vllm_gym": uv_py_executable(["nemo_gym", "vllm"]),
+    "dynamic_sglang": uv_py_executable(["sglang"]),
+}))
+"""
+
+
+@pytest.mark.parametrize("use_system_executable", [False, True])
+def test_py_executable_by_extras_overrides_named_extras(
+    tmp_path, use_system_executable
+):
+    mcore_python = tmp_path / "mcore-python"
+    vllm_python = tmp_path / "vllm-python"
+    for interpreter in (mcore_python, vllm_python):
+        interpreter.write_text("")
+    env = dict(os.environ)
+    env["NEMO_RL_PY_EXECUTABLES_SYSTEM"] = "1" if use_system_executable else "0"
+    env["NEMO_RL_PY_EXECUTABLE_BY_EXTRAS"] = (
+        f"mcore={mcore_python}; vllm , nemo_gym={vllm_python}"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", _BY_EXTRAS_PROBE],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert result.returncode == 0, result.stderr
+    payload = json.loads(result.stdout.strip().splitlines()[-1])
+
+    assert payload["mcore"] == str(mcore_python)
+    assert payload["vllm_gym"] == str(vllm_python)
+    assert payload["dynamic_vllm_gym"] == str(vllm_python)
+    # Extras the variable does not name keep the existing behaviour.
+    for unnamed in (payload["base"], payload["dynamic_sglang"]):
+        if use_system_executable:
+            assert unnamed == sys.executable
+        else:
+            assert unnamed.startswith("uv run")
+
+
+@pytest.mark.parametrize("spec", ["vllm", "vllm=", "vllm=/does/not/exist"])
+def test_py_executable_by_extras_rejects_bad_entries(monkeypatch, spec):
+    from nemo_rl.distributed.virtual_cluster import py_executable_overrides
+
+    monkeypatch.setenv("NEMO_RL_PY_EXECUTABLE_BY_EXTRAS", spec)
+    with pytest.raises(ValueError, match="NEMO_RL_PY_EXECUTABLE_BY_EXTRAS"):
+        py_executable_overrides()
+
+
 def test_init_ray_worker_setup_drops_srun_env_in_trtllm_workers_only():
     """TRT-LLM's MPI_Init breaks under srun's launcher env; other workers keep it."""
     from nemo_rl.distributed.virtual_cluster import init_ray
