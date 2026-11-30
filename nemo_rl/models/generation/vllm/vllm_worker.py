@@ -45,6 +45,7 @@ from nemo_rl.models.generation.vllm.config import (
     VLLM_SPARSE_REFIT_TRANSPORTS,
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
+    resolve_vllm_sleep_mode,
     validate_nvfp4_pertoken_model,
     vllm_fp32_lm_head_enabled,
 )
@@ -806,7 +807,7 @@ class BaseVllmGenerationWorker:
             enforce_eager=self.cfg["vllm_cfg"]["enforce_eager"],
             max_model_len=self.cfg["vllm_cfg"]["max_model_len"],
             trust_remote_code=True,
-            enable_sleep_mode=True,
+            enable_sleep_mode=resolve_vllm_sleep_mode(self.cfg),
             # Set disable_log_stats=False so that self.llm.get_metrics() works.
             disable_log_stats=False,
             **vllm_kwargs,

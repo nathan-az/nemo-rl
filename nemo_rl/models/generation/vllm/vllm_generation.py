@@ -63,6 +63,7 @@ from nemo_rl.models.generation.rollout_result import rollout_result_from_wire
 from nemo_rl.models.generation.vllm.config import (
     REFITTABLE_FP8_KV_CACHE_DTYPES,
     VllmConfig,
+    resolve_vllm_sleep_mode,
     validate_vllm_async_actor_settings,
     validate_vllm_quantization_config,
 )
@@ -310,6 +311,7 @@ class VllmGeneration(GenerationInterface):
         """
         validate_vllm_quantization_config(config)
         validate_vllm_async_actor_settings(config)
+        resolve_vllm_sleep_mode(config)
 
         # Store config
         self.cfg = config

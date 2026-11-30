@@ -346,6 +346,8 @@ policy:
       gpu_memory_utilization: 0.6
       max_model_len: ${policy.max_total_sequence_length}
       enforce_eager: False
+      # vLLM sleep mode (cuMem allocator). null follows colocated.enabled; colocated inference requires it.
+      enable_sleep_mode: null
       use_deep_gemm: False
       num_last_layers_in_bf16: 0
       num_first_layers_in_bf16: 0

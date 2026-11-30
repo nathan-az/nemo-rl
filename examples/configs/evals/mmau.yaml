@@ -28,6 +28,8 @@ generation:
     gpu_memory_utilization: 0.9
     max_model_len: 8000
     enforce_eager: False
+    # vLLM sleep mode (cuMem allocator). null follows colocated.enabled; colocated inference requires it.
+    enable_sleep_mode: null
     skip_tokenizer_init: False
     # false: use NeMo-RL's legacy refit loader; true: opt into vLLM reload_weights.
     refit_with_reload_api: false

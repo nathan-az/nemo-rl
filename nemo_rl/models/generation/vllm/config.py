@@ -102,6 +102,9 @@ class VllmSpecificArgs(TypedDict):
         "auto", "fp8", "fp8_e4m3", "fp8_ds_mla", "fp8_per_token_head"
     ]
     enforce_eager: NotRequired[bool]
+    # vLLM sleep mode (cuMem allocator). None follows colocated.enabled; colocated
+    # inference requires it.
+    enable_sleep_mode: NotRequired[bool | None]
     enable_return_routed_experts: NotRequired[bool]
     # Collect vLLM request, cache, and cumulative token counters in a model-owner
     # background thread for performance diagnostics.
@@ -350,6 +353,24 @@ def validate_vllm_quantization_config(config: VllmConfig) -> None:
             "refit_with_reload_api; prequantized refit uses receiver scale names "
             "that are not accepted by vLLM's native reload path."
         )
+
+
+def resolve_vllm_sleep_mode(config: VllmConfig) -> bool:
+    """Return whether the engine enables vLLM sleep mode.
+
+    Only colocated inference sleeps between generation phases, so ``None``
+    follows ``colocated.enabled``.
+    """
+    colocated = config["colocated"]["enabled"]
+    enable_sleep_mode = config["vllm_cfg"].get("enable_sleep_mode")
+    if enable_sleep_mode is None:
+        return colocated
+    if colocated and not enable_sleep_mode:
+        raise ValueError(
+            "vllm_cfg.enable_sleep_mode=false is not supported with colocated "
+            "inference: the engine sleeps while the policy trains."
+        )
+    return enable_sleep_mode
 
 
 def validate_vllm_async_actor_settings(config: VllmConfig) -> None:
