@@ -1,0 +1,68 @@
+# Muse Spark Open 816B-A42B (NVFP4) LoRA GRPO on GraphWalks, 2 x 8xB200, non-colocated:
+# one node trains (Megatron, TP8+SP / EP8, frozen NVFP4 experts, LoRA r16 merged into the refit),
+# the other generates (vLLM 0.34, TP8 / EP8, its own NVFP4 experts, W4A4 FlashInfer TRT-LLM MoE).
+# Refit sends only the dense and merged-LoRA BF16 weights over NCCL (EFA): the frozen experts have
+# no Megatron parameters, and the frozen router is excluded (refit_param_filter) because vLLM
+# folds its output multiplier into the weight on load.
+#
+# Needs the per-node bring-up in /shared/muse-grpo-mn/scripts (node_setup.sh) and env_mn.sh.
+# Defaults to the 4-layer model for the smoke test; for the full model override
+#   policy.model_name=/opt/models/muse-spark-nvfp4
+#   policy.pretrained_checkpoint.path=/opt/ckpt/muse_mcore/full/iter_0000000
+defaults: grpo-muse-spark-816b-1n8g-megatron_generation-lora-graphwalks.yaml
+grpo:
+  num_prompts_per_step: 2
+  num_generations_per_prompt: 4
+  max_num_steps: 3
+  val_period: 0
+loss_fn:
+  reference_policy_kl_penalty: 0.0
+  # vLLM's experts are W4A4, training's are W4A16: correct the mismatch, and watch
+  # "Generation KL Error" in the step log.
+  use_importance_sampling_correction: true
+policy:
+  model_name: /opt/models/muse-spark-nvfp4-L4
+  pretrained_checkpoint:
+    format: megatron_bridge
+    path: /opt/ckpt/muse_mcore/L4/iter_0000000
+  train_global_batch_size: 8
+  generation_batch_size: 8
+  max_total_sequence_length: 12288
+  generation:
+    backend: vllm
+    # Megatron LoRA can only refit merged weights.
+    lora_refit_mode: merged
+    refit_transport: null
+    # Refit only what LoRA changes (r16 on linear_qkv, linear_proj, fc1/fc2_latent_proj = HF
+    # q/k/v/gate_proj, o_proj, pre/post_expert_proj). vLLM keeps every other weight as it loaded
+    # and post-processed it (router with output_multiplier folded in, repacked NVFP4 experts).
+    refit_param_filter:
+      include_regex: '\.self_attn\.(q|k|v|gate|o)_proj\.weight$|\.mlp\.(pre|post)_expert_proj\.weight$'
+    max_new_tokens: 512
+    vllm_cfg:
+      async_engine: false
+      tensor_parallel_size: 8
+      expert_parallel_size: 8
+      pipeline_parallel_size: 1
+      gpu_memory_utilization: 0.8
+      max_model_len: ${policy.max_total_sequence_length}
+      enforce_eager: true
+      # Real NVFP4 weights from disk. The default for training is "dummy" (everything arrives by
+      # refit), but this refit only carries the LoRA-target projections (refit_param_filter).
+      load_format: auto
+    vllm_kwargs:
+      language_model_only: true
+    colocated:
+      enabled: false
+      resources:
+        gpus_per_node: 8
+        num_nodes: 1
+data:
+  max_input_seq_length: 10240
+  train:
+    data_path: /opt/data/graphwalks/train_1k-8k.jsonl
+cluster:
+  gpus_per_node: 8
+  num_nodes: 2
+logger:
+  log_dir: /shared/muse-grpo-mn/logs/nrl/grpo-muse-spark-2n

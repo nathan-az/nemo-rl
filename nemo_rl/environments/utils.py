@@ -61,6 +61,9 @@ ENV_REGISTRY: Dict[str, EnvRegistryEntry] = {
     "nemo_gym": {
         "actor_class_fqn": "nemo_rl.environments.nemo_gym.NemoGym",
     },
+    "graphwalks": {
+        "actor_class_fqn": "nemo_rl.environments.graphwalks_environment.GraphWalksEnvironment",
+    },
 }
 
 

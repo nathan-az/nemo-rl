@@ -1,0 +1,124 @@
+# Muse Spark Open 816B-A42B (NVFP4) LoRA GRPO on GraphWalks, one 8xB200 node.
+# Training and Megatron-Core generation share one model (colocated, reshardless):
+# TP8 + SP for attention/dense, EP8 for the frozen NVFP4 experts, CP1 (inference has no CP).
+# Needs the muse_lora runtime patches (scripts/env_nrl.sh): frozen NVFP4 expert modules.
+defaults: ../../grpo_math_1B.yaml
+grpo:
+  num_prompts_per_step: 8
+  num_generations_per_prompt: 8
+  max_num_steps: 20
+  val_period: 0
+  max_val_samples: 64
+  val_batch_size: 64
+loss_fn:
+  # KL 0 avoids building a reference model; with LoRA it would be a second copy of the base.
+  reference_policy_kl_penalty: 0.0
+  use_importance_sampling_correction: false
+checkpointing:
+  enabled: false
+  checkpoint_dir: /opt/ckpt/nrl/grpo-muse-spark-graphwalks
+policy:
+  model_name: /opt/models/muse-spark-nvfp4
+  # Dense weights only (convert with muse_lora.convert_mcore): Muse uses a builder-backed
+  # ModelConfig, which NeMo-RL's provider-based HF import cannot build.
+  pretrained_checkpoint:
+    format: megatron_bridge
+    path: /opt/ckpt/muse_mcore/full/iter_0000000
+  tokenizer:
+    chat_template_kwargs:
+      reasoning_effort: low
+  train_global_batch_size: 64
+  train_micro_batch_size: 1
+  generation_batch_size: 64
+  logprob_batch_size: 1
+  max_total_sequence_length: 40960
+  make_sequence_length_divisible_by: 64
+  automodel_cfg:
+    enabled: false
+  megatron_cfg:
+    enabled: true
+    empty_unused_memory_level: 2
+    activation_checkpointing: true
+    recompute_granularity: full
+    tensor_model_parallel_size: 8
+    sequence_parallel: true
+    expert_model_parallel_size: 8
+    expert_tensor_parallel_size: 1
+    pipeline_model_parallel_size: 1
+    context_parallel_size: 1
+    freeze_moe_router: true
+    moe_router_dtype: fp32
+    moe_token_dispatcher_type: alltoall
+    apply_rope_fusion: true
+    bias_activation_fusion: true
+    checkpoint:
+      async_save: false
+    peft:
+      enabled: true
+      target_modules: [linear_qkv, linear_proj, fc1_latent_proj, fc2_latent_proj]
+      dim: 16
+      alpha: 32
+    optimizer:
+      lr: 2.0e-5
+      min_lr: 2.0e-5
+      weight_decay: 0.0
+      adam_beta2: 0.95
+      use_precision_aware_optimizer: false
+    scheduler:
+      lr_warmup_iters: 0
+      lr_warmup_init: 2.0e-5
+    distributed_data_parallel_config:
+      grad_reduce_in_fp32: true
+  sequence_packing:
+    enabled: true
+  generation:
+    backend: megatron
+    # Validation only: the colocated model applies the adapters in its own forward (no refit).
+    lora_refit_mode: merged
+    refit_transport: mcore
+    max_new_tokens: 4096
+    temperature: 1.0
+    top_p: 1.0
+    top_k: null
+    stop_token_ids: [200001, 200008]
+    mcore_generation_config:
+      cuda_graph_impl: none
+      num_cuda_graphs: null
+      use_cuda_graphs_for_non_decode_steps: false
+      inference_cuda_graph_scope: none
+      buffer_size_gb: 30
+      block_size_tokens: 256
+      max_tokens: 16384
+      enable_chunked_prefill: true
+      enable_prefix_caching: true
+      kv_cache_management_mode: recompute
+      refit_backend: nccl
+    colocated:
+      enabled: true
+data:
+  max_input_seq_length: 36864
+  shuffle: true
+  train:
+    dataset_name: ResponseDataset
+    data_path: /opt/data/graphwalks/train_8k-32k.jsonl
+    input_key: prompt
+    output_key: answer
+  validation: null
+  default:
+    prompt_file: null
+    system_prompt_file: null
+    processor: math_hf_data_processor
+    env_name: graphwalks
+env:
+  graphwalks:
+    num_workers: 1
+cluster:
+  gpus_per_node: 8
+  num_nodes: 1
+logger:
+  log_dir: /shared/muse-lora/logs/nrl/grpo-muse-spark-graphwalks
+  wandb_enabled: false
+  tensorboard_enabled: false
+  mlflow_enabled: false
+  swanlab_enabled: false
+  monitor_gpus: false

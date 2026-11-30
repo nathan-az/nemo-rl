@@ -86,6 +86,7 @@ ACTOR_ENVIRONMENTS: dict[str, list[str] | None] = {
     ],
     "nemo_rl.environments.math_environment.MathEnvironment": None,
     "nemo_rl.environments.math_environment.MathMultiRewardEnvironment": None,
+    "nemo_rl.environments.graphwalks_environment.GraphWalksEnvironment": None,
     "nemo_rl.environments.vlm_environment.VLMEnvironment": None,
     "nemo_rl.environments.code_environment.CodeEnvironment": None,
     "nemo_rl.environments.reward_model_environment.RewardModelEnvironment": None,
