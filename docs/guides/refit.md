@@ -50,6 +50,7 @@ These options are optional. Enable one only after you measure its effect on your
 |---|---|---|
 | `policy.generation.vllm_cfg.refit_prequantize` | Megatron policy with MXFP8 vLLM rollout | Quantizes supported weights before transfer. See [Optional trainer-side MXFP8 refit](../fp8.md#optional-trainer-side-mxfp8-refit) for requirements and exclusions. |
 | `policy.refit_buffer_size_gb` | Refit paths that stage weights in buffers | Sets a fixed buffer size in GiB. NCCL broadcast uses the same size on both sides to keep chunk boundaries equal. |
+| `policy.generation.refit_param_filter` | Megatron policy, vLLM rollout, `refit_transport: null`, real vLLM weights (`load_format` other than `dummy`), no FP8 rollout | Streams only the exported weights that match `include_regex` and do not match `exclude_regex`. Use it when most of the model is frozen, for example merged LoRA: vLLM keeps every dropped weight exactly as it loaded it, and post-processes only the modules whose weights the refit replaced. A refit that loads into a module needing vLLM's layerwise reload (for example `flashinfer_trtllm` BF16 MoE experts) fails instead of corrupting it. |
 
 ### TensorRT-LLM Routed-Expert FP8
 

@@ -95,6 +95,7 @@ from nemo_rl.models.generation.vllm.collective_rpc import (
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
+    parse_refit_param_filter,
 )
 from nemo_rl.models.generation.vllm.multi_api import MultiAPIServerPool
 from nemo_rl.models.generation.vllm.progress_reader import VllmProgressReader
@@ -797,6 +798,8 @@ class VllmAsyncGenerationWorkerImpl(
                         "RoutedExperts targets across the vLLM model"
                     )
         self.vllm_device_ids = await self.report_device_id_async()
+        if parse_refit_param_filter(self.cfg) is not None:
+            await self.llm.collective_rpc("configure_partial_refit", args=(True,))
         if self._mtp_speculative_enabled:
             await self.llm.collective_rpc(
                 "configure_mtp_drafter_weight_source",

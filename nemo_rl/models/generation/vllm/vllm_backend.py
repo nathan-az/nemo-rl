@@ -191,6 +191,46 @@ def _reload_target_module_ids(
     return {id(module) for target in reload_targets for module in target.modules()}
 
 
+def _process_modules_after_partial_refit(
+    model: torch.nn.Module,
+    loaded_param_names: set[str],
+    layerwise_reload_module_ids: set[int],
+) -> None:
+    """Post-process only the modules whose own parameters a partial refit loaded.
+
+    vLLM's model-wide ``process_weights_after_loading`` assumes every weight
+    was just loaded from the checkpoint. After a partial refit it would re-run
+    one-shot transforms (repacking, scale folding) over weights that are
+    already in runtime layout.
+    """
+    from vllm.model_executor.layers.quantization.base_config import (
+        QuantizeMethodBase,
+    )
+
+    modules = dict(model.named_modules())
+    owner_names = {name.rpartition(".")[0] for name in loaded_param_names}
+    unknown = sorted(owner_names - modules.keys())
+    if unknown:
+        raise RuntimeError(
+            f"Partial refit loaded parameters of unknown modules: {unknown[:8]}"
+        )
+    for owner_name in sorted(owner_names):
+        module = modules[owner_name]
+        if id(module) in layerwise_reload_module_ids:
+            raise RuntimeError(
+                f"Partial refit loaded weights into {owner_name!r}, which needs "
+                "vLLM's layerwise reload. Exclude its weights with "
+                "policy.generation.refit_param_filter, or refit every weight."
+            )
+        quant_method = getattr(module, "quant_method", None)
+        if isinstance(quant_method, QuantizeMethodBase):
+            quant_method.process_weights_after_loading(module)
+            continue
+        hook = getattr(module, "process_weights_after_loading", None)
+        if callable(hook):
+            hook()
+
+
 def _process_mxfp8_modules_after_native_reload(
     model: torch.nn.Module, reloaded_module_ids: set[int]
 ) -> None:
@@ -684,6 +724,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
     _nrl_mxfp8_linear_reload_roots: tuple[torch.nn.Module, ...] | None = None
     hf_to_local_param_map: HFToLocalParamMap
     _nrl_layerwise_reload_active: bool = False
+    # Set by configure_partial_refit when policy.generation.refit_param_filter
+    # restricts the refit stream; the loaded names drive the partial finalize.
+    _nrl_partial_refit: bool = False
+    _nrl_partial_refit_loaded: set[str] | None = None
     # Initialization detaches parameters, so any later failure leaves this
     # worker unsafe to reuse. Keep the original failure for the worker lifetime.
     _nrl_layerwise_reload_failure: BaseException | None = None
@@ -789,6 +833,15 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
     def _load_hf_weights(self, policy_weights: list[tuple[str, torch.Tensor]]) -> None:
         from nemo_rl.models.generation.vllm.quantization import fp8
 
+        if self._nrl_partial_refit_loaded is not None:
+            loaded = self._load_full_hf_weights(policy_weights)
+            if loaded is None:
+                raise RuntimeError(
+                    "Partial refit needs the vLLM model's load_weights to report "
+                    "the parameters it loaded."
+                )
+            self._nrl_partial_refit_loaded.update(loaded)
+            return
         if fp8.is_fp8_model(self.model_runner.vllm_config):
             fp8.load_weights(
                 policy_weights,
@@ -1212,6 +1265,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         """
         found = find_draft_model(self.model_runner)
         return None if found is None else found[1]
+
+    def configure_partial_refit(self, enabled: bool) -> None:
+        """Record whether refits carry only a filtered subset of the weights."""
+        self._nrl_partial_refit = enabled
 
     def configure_mtp_drafter_weight_source(self, weights_from_refit: bool) -> None:
         """Record whether the trainer owns and refreshes the MTP weights."""
@@ -1660,6 +1717,10 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         """Return whether this transport needs vLLM's layerwise lifecycle."""
         if transport not in ("ipc", "collective", "nccl_reshard"):
             return False
+        if self._nrl_partial_refit:
+            # A partial refit loads only the filtered weights directly; loading
+            # into a layerwise-reload target is rejected at finalize.
+            return False
         # DSV4 FP8 stays limited to IPC and collective: NCCL reshard writes
         # through prepare-time parameter specs that a full-model reload replaces.
         return (
@@ -1916,11 +1977,27 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
                 self._refit_unusable_reason,
             )
 
+        if self._nrl_partial_refit:
+            self._nrl_partial_refit_loaded = set()
+
         def finalize() -> None:
             with set_current_vllm_config(self.model_runner.vllm_config):
-                process_weights_after_loading(
-                    self.model_runner.model, self.model_config, self.device
-                )
+                if self._nrl_partial_refit_loaded is not None:
+                    model = self.model_runner.model
+                    _process_modules_after_partial_refit(
+                        model,
+                        self._nrl_partial_refit_loaded,
+                        _reload_target_module_ids(
+                            (
+                                *_unquantized_flashinfer_trtllm_modules(model),
+                                *self._get_mxfp8_linear_reload_roots(),
+                            )
+                        ),
+                    )
+                else:
+                    process_weights_after_loading(
+                        self.model_runner.model, self.model_config, self.device
+                    )
                 self._maybe_process_draft_after_loading(process_weights_after_loading)
             self._maybe_process_mtp_drafter_after_loading()
 
@@ -1935,6 +2012,8 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         except BaseException as error:
             self._mark_refit_unusable(error)
             raise
+        finally:
+            self._nrl_partial_refit_loaded = None
         self._refit_unusable_reason = None
 
     def _new_model_update_coverage(self) -> ModelUpdateCoverage | None:
@@ -2001,6 +2080,11 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
         self, preparer: _ReloadWeightPreparer
     ) -> bool:
         """Receive IPC batches through vLLM's native layerwise reload API."""
+        if self._nrl_partial_refit:
+            raise RuntimeError(
+                "policy.generation.refit_param_filter does not support refit "
+                "through vLLM's reload-weight API."
+            )
         try:
             self.maybe_init_zmq()
             manifest = _IPCWeightManifest(self.state_dict_info)
@@ -2330,6 +2414,11 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
             "Please call prepare_refit_info when initializing the worker."
         )
 
+        if refit_with_reload_api and self._nrl_partial_refit:
+            raise RuntimeError(
+                "policy.generation.refit_param_filter does not support "
+                "refit_with_reload_api=True."
+            )
         if refit_with_reload_api and self._uses_deepseek_v4_fp8_refit():
             raise RuntimeError(
                 "DeepSeek V4 FP8 does not support refit_with_reload_api=True "

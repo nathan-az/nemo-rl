@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import re
 import warnings
 from collections.abc import Mapping
 from typing import Annotated, Any, Literal, NotRequired, TypedDict, cast, get_args
@@ -240,6 +241,18 @@ class VllmCheckpointEnginePluginConfig(BaseModel, extra="allow"):
     release_after_refit: bool = False
 
 
+class VllmRefitParamFilterConfig(BaseModel, extra="forbid"):
+    """Restrict the refit stream to the weights that can change.
+
+    Each regex is matched (``re.search``) against the exported HF weight names.
+    vLLM keeps every weight the filter drops exactly as it loaded it from the
+    checkpoint, so the frozen weights never pass through a refit.
+    """
+
+    include_regex: str | None = None
+    exclude_regex: str | None = None
+
+
 class VllmRefitConfig(BaseModel, extra="allow"):
     sparse: VllmSparseRefitConfig = Field(default_factory=VllmSparseRefitConfig)
     nixl: VllmNixlRefitConfig = Field(default_factory=VllmNixlRefitConfig)
@@ -257,6 +270,9 @@ class VllmConfig(GenerationConfig):
     # A custom checkpoint engine may use a ``module:ClassName`` selector.
     refit_transport: NotRequired[VllmRefitSelector | str | None]
     refit_cfg: NotRequired[VllmRefitConfig | None]
+    # Partial refit: stream only the weights matching include_regex and not
+    # matching exclude_regex (see VllmRefitParamFilterConfig). Null streams all.
+    refit_param_filter: NotRequired[VllmRefitParamFilterConfig | None]
     # LoRA policies use vLLM's factorized adapter runtime by default. Set to
     # ``merged`` to opt into materializing and refitting full ``W + BA`` weights.
     lora_refit_mode: NotRequired[LoraRefitMode]
@@ -682,6 +698,26 @@ def _reject_native_mxfp8_linear_refit_transport(
         f"kernels (linear_backend={linear_backend!r}). Use refit_transport=null "
         "(collective/IPC) or a non-native linear_backend."
     )
+
+
+def parse_refit_param_filter(
+    config: VllmConfig,
+) -> VllmRefitParamFilterConfig | None:
+    """Return the partial-refit filter, or None when every weight is refit."""
+    raw = config.get("refit_param_filter")
+    if raw is None:
+        return None
+    param_filter = (
+        raw
+        if isinstance(raw, VllmRefitParamFilterConfig)
+        else VllmRefitParamFilterConfig.model_validate(raw)
+    )
+    if param_filter.include_regex is None and param_filter.exclude_regex is None:
+        return None
+    for regex in (param_filter.include_regex, param_filter.exclude_regex):
+        if regex is not None:
+            re.compile(regex)
+    return param_filter
 
 
 def normalize_vllm_refit_config(config: VllmConfig) -> VllmRefitConfig | None:

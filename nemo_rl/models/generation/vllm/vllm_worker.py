@@ -45,6 +45,7 @@ from nemo_rl.models.generation.vllm.config import (
     VLLM_SPARSE_REFIT_TRANSPORTS,
     VllmConfig,
     parse_nvfp4_pertoken_rollout,
+    parse_refit_param_filter,
     validate_nvfp4_pertoken_model,
     vllm_fp32_lm_head_enabled,
 )
@@ -1099,6 +1100,8 @@ class VllmGenerationWorkerImpl(VllmCheckpointEngineRpcMixin, BaseVllmGenerationW
                         "RoutedExperts targets across the vLLM model"
                     )
         self.vllm_device_ids = self.report_device_id()
+        if parse_refit_param_filter(self.cfg) is not None:
+            self.llm.collective_rpc("configure_partial_refit", args=(True,))
         if self._mtp_speculative_enabled:
             self.llm.collective_rpc(
                 "configure_mtp_drafter_weight_source",

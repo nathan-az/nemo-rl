@@ -29,6 +29,7 @@ from nemo_rl.distributed.worker_group_utils import get_nsight_config_if_pattern_
 from nemo_rl.models.generation.vllm.config import (
     LEGACY_VLLM_FP32_LM_HEAD_ENV_VAR,
     VllmSpecificArgs,
+    parse_refit_param_filter,
     vllm_fp32_lm_head_enabled,
 )
 from nemo_rl.utils.cuda_ipc import normalize_cuda_ipc_handle
@@ -147,6 +148,54 @@ def validate_lora_refit_policy_config(
             f"precision, got {policy_config['precision']!r}."
         )
     return cast(LoraRefitMode, mode)
+
+
+def validate_refit_param_filter_policy_config(policy_config: "PolicyConfig") -> None:
+    """Reject partial refit (generation.refit_param_filter) where it is unsupported.
+
+    The filter drops weights from the refit stream, so the rollout engine must
+    already hold real values for them and the receiver must load the filtered
+    stream directly.
+    """
+    generation_config = policy_config.get("generation")
+    if generation_config is None or generation_config["backend"] != "vllm":
+        if generation_config is not None and generation_config.get(
+            "refit_param_filter"
+        ):
+            raise ValueError(
+                "policy.generation.refit_param_filter requires "
+                "policy.generation.backend=vllm."
+            )
+        return
+    if parse_refit_param_filter(generation_config) is None:
+        return
+    if not policy_config.get("megatron_cfg", {}).get("enabled", False):
+        raise ValueError(
+            "policy.generation.refit_param_filter requires the Megatron policy "
+            "(policy.megatron_cfg.enabled=true)."
+        )
+    if generation_config.get("refit_transport") is not None:
+        raise ValueError(
+            "policy.generation.refit_param_filter requires refit_transport=null "
+            "(collective or CUDA IPC refit)."
+        )
+    vllm_cfg = generation_config["vllm_cfg"]
+    if vllm_cfg.get("load_format") == "dummy":
+        raise ValueError(
+            "policy.generation.refit_param_filter requires vllm_cfg.load_format "
+            "to load real weights: the weights it drops are never refit."
+        )
+    if vllm_cfg.get("precision") == "fp8" or str(
+        vllm_cfg.get("kv_cache_dtype", "auto")
+    ).startswith("fp8"):
+        raise ValueError(
+            "policy.generation.refit_param_filter does not support FP8 rollout "
+            "weights or KV caches."
+        )
+    if generation_config.get("lora_refit_mode") == "native":
+        raise ValueError(
+            "policy.generation.refit_param_filter requires lora_refit_mode=merged."
+        )
 
 
 def configure_lora_refit(policy_config: "PolicyConfig") -> None:

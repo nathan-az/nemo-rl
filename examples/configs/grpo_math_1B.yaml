@@ -539,6 +539,9 @@ policy:
     # Non-colocated vLLM, Megatron or TensorRT-LLM (routed MoE experts, pure EP)
     # generation supports nccl_reshard (M-to-N).
     refit_transport: null
+    # Partial refit (Megatron policy, refit_transport=null, real vLLM weights): stream only the
+    # weights matching include_regex and not exclude_regex; vLLM keeps the rest as loaded.
+    refit_param_filter: null
     # LoRA refit representation for vLLM. Native keeps A/B factorized and is
     # the correctness-first default; merged materializes full W + BA weights.
     lora_refit_mode: native
