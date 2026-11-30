@@ -235,6 +235,14 @@ class AutomodelConfig(TypedDict):
     # Bitwise-reproducible forward/backward via deterministic kernels, at some
     # step-time cost. Applies to policy workers only.
     deterministic: NotRequired[bool]
+    # When True, computes next-token logprobs from the final hidden states with
+    # cut-cross-entropy (impl="cce_exact"), so the [batch, seq_len, vocab_size]
+    # logits are never materialized. Requires the cut-cross-entropy package and
+    # bf16/fp16 precision. Supports LOGPROB losses (GRPO, PPO, SFT, DPO, MPO) and
+    # logprob inference, including under context parallelism. Not compatible with
+    # tensor or pipeline parallelism, sequence packing, draft co-training, score
+    # centering, generation temperature != 1.0, or top-k/top-p filtering.
+    use_fused_linear_logprobs: NotRequired[bool]
 
 
 class SequencePackingConfigDisabled(TypedDict):

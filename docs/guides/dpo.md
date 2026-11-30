@@ -244,6 +244,7 @@ policy:
 - Context parallelism is not supported when fused linear logprobs are enabled.
 - Sequence packing is not supported with DPO regardless of this setting (see [#719](https://github.com/NVIDIA-NeMo/RL/issues/719)).
 - The `fused_linear_logprobs_chunk_size` parameter controls the trade-off between memory savings and compute throughput. The default value of 256 is a good starting point.
+- On the Automodel backend, set `policy.automodel_cfg.use_fused_linear_logprobs: true` instead; see the [GRPO guide](grpo.md#automodel-backend) for its requirements.
 
 ## Evaluate the Trained Model
 

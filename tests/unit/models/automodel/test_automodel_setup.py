@@ -30,12 +30,14 @@ except ImportError:
 import torch
 from nemo_automodel.components.checkpoint.checkpointing import Checkpointer
 
+from nemo_rl.algorithms.logits_sampling_utils import TrainingSamplingParams
 from nemo_rl.models.automodel.checkpoint import AutomodelCheckpointManager
 from nemo_rl.models.automodel.config import DistributedContext
 from nemo_rl.models.automodel.setup import (
     ModelAndOptimizerState,
     RuntimeConfig,
     _maybe_set_force_hf,
+    _validate_fused_linear_logprobs_config,
     get_tokenizer,
     setup_distributed,
     setup_model_and_optimizer,
@@ -720,6 +722,66 @@ class TestValidateAndPrepareConfig:
         )
 
         assert result.hf_config_overrides == {}
+
+
+@pytest.mark.automodel
+class TestValidateFusedLinearLogprobsConfig:
+    """Setup-time checks for policy.automodel_cfg.use_fused_linear_logprobs."""
+
+    @staticmethod
+    def _validate(config, **overrides):
+        kwargs = {
+            "dtype": torch.bfloat16,
+            "enable_seq_packing": False,
+            "is_reward_model": False,
+            "sampling_params": TrainingSamplingParams(),
+        }
+        kwargs.update(overrides)
+        _validate_fused_linear_logprobs_config(config, **kwargs)
+
+    @patch("nemo_rl.models.automodel.setup.HAVE_CUT_CROSS_ENTROPY", True)
+    def test_supported_config_passes(self, mock_config):
+        mock_config["automodel_cfg"]["use_fused_linear_logprobs"] = True
+        mock_config["automodel_cfg"]["context_parallel_size"] = 2
+        self._validate(mock_config)
+        self._validate(mock_config, dtype=torch.float16, sampling_params=None)
+
+    @pytest.mark.parametrize(
+        ("cfg_updates", "overrides", "match"),
+        [
+            ({}, {"is_reward_model": True}, "reward models"),
+            ({}, {"enable_seq_packing": True}, "sequence packing"),
+            ({"tensor_parallel_size": 2}, {}, "tensor_parallel_size > 1"),
+            ({"pipeline_parallel_size": 2}, {}, "pipeline_parallel_size > 1"),
+            ({}, {"dtype": torch.float32}, "needs bfloat16 or float16"),
+            (
+                {},
+                {"sampling_params": TrainingSamplingParams(temperature=0.7)},
+                "temperature",
+            ),
+            ({}, {"sampling_params": TrainingSamplingParams(top_k=20)}, "top-k"),
+            ({}, {"sampling_params": TrainingSamplingParams(top_p=0.9)}, "top-k"),
+        ],
+    )
+    @patch("nemo_rl.models.automodel.setup.HAVE_CUT_CROSS_ENTROPY", True)
+    def test_unsupported_combination_raises(
+        self, mock_config, cfg_updates, overrides, match
+    ):
+        mock_config["automodel_cfg"]["use_fused_linear_logprobs"] = True
+        mock_config["automodel_cfg"].update(cfg_updates)
+        with pytest.raises(ValueError, match=match):
+            self._validate(mock_config, **overrides)
+
+    @patch("nemo_rl.models.automodel.setup.HAVE_CUT_CROSS_ENTROPY", False)
+    def test_missing_cut_cross_entropy_raises(self, mock_config):
+        mock_config["automodel_cfg"]["use_fused_linear_logprobs"] = True
+        with pytest.raises(ImportError, match="cut-cross-entropy"):
+            self._validate(mock_config)
+
+    @patch("nemo_rl.models.automodel.setup.HAVE_CUT_CROSS_ENTROPY", False)
+    def test_disabled_skips_checks(self, mock_config):
+        mock_config["automodel_cfg"]["tensor_parallel_size"] = 2
+        self._validate(mock_config, enable_seq_packing=True)
 
 
 @pytest.mark.automodel

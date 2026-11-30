@@ -101,6 +101,15 @@ def _automodel_dspark_config():
     }
 
 
+def test_automodel_draft_with_fused_linear_logprobs_is_rejected():
+    """Automodel draft training needs the policy's full next-token logits for
+    the teacher, which use_fused_linear_logprobs never materializes."""
+    config = _automodel_dspark_config()
+    config["automodel_cfg"]["use_fused_linear_logprobs"] = True
+    with pytest.raises(ValueError, match="use_fused_linear_logprobs"):
+        _init_policy(config)
+
+
 def test_automodel_dspark_draft_config_passes_backend_guards():
     """dspark on the Automodel backend must clear the
     "requires the Automodel backend" guard in lm_policy.py -- every other test

@@ -287,6 +287,11 @@ class Policy(ColocatablePolicyInterface, GenerationInterface):
                     # left on CPU after offload_before_refit, causing a device
                     # mismatch in optimizer.step() on the next training step.
                     "cpu_offload": bool(automodel_cfg.get("cpu_offload", False)),
+                    # The draft distills from the full next-token logits, which
+                    # the fused path never materializes.
+                    "use_fused_linear_logprobs": bool(
+                        automodel_cfg.get("use_fused_linear_logprobs")
+                    ),
                 }
                 enabled_unsupported = [name for name, on in unsupported.items() if on]
                 if enabled_unsupported:

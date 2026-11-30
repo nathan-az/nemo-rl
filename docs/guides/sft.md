@@ -524,3 +524,4 @@ policy:
 - This optimization applies to SFT training with `NLLLoss` and DPO training. See the [DPO guide](dpo.md#chunked-fused-linear-logprobs) for DPO-specific details.
 - Context parallelism is not supported when fused linear logprobs are enabled.
 - The `fused_linear_logprobs_chunk_size` parameter controls the trade-off between memory savings and compute throughput. The default value of 256 is a good starting point.
+- On the Automodel backend, set `policy.automodel_cfg.use_fused_linear_logprobs: true` instead; see the [GRPO guide](grpo.md#automodel-backend) for its requirements.
