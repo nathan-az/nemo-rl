@@ -23,6 +23,7 @@ from nemo_rl.models.generation.interfaces import GenerationConfig
 from nemo_rl.models.generation.vllm.config import (
     VllmConfig,
     resolve_vllm_kv_cache_dtype,
+    resolve_vllm_sleep_mode,
     validate_vllm_async_actor_settings,
     validate_vllm_quantization_config,
 )
@@ -312,3 +313,35 @@ def test_async_actor_settings_accept_supported_options(vllm_cfg: dict) -> None:
 
 def test_async_actor_settings_allow_omitted_vllm_cfg() -> None:
     validate_vllm_async_actor_settings(cast(VllmConfig, {}))
+
+
+@pytest.mark.parametrize(
+    ("colocated", "enable_sleep_mode", "expected"),
+    [
+        (True, None, True),
+        (False, None, False),
+        (True, True, True),
+        (False, True, True),
+        (False, False, False),
+    ],
+)
+def test_sleep_mode_follows_colocation_unless_set(
+    colocated: bool, enable_sleep_mode: bool | None, expected: bool
+) -> None:
+    config = cast(
+        VllmConfig,
+        {
+            "colocated": {"enabled": colocated},
+            "vllm_cfg": {"enable_sleep_mode": enable_sleep_mode},
+        },
+    )
+    assert resolve_vllm_sleep_mode(config) is expected
+
+
+def test_sleep_mode_off_rejects_colocated_inference() -> None:
+    config = cast(
+        VllmConfig,
+        {"colocated": {"enabled": True}, "vllm_cfg": {"enable_sleep_mode": False}},
+    )
+    with pytest.raises(ValueError, match="enable_sleep_mode=false"):
+        resolve_vllm_sleep_mode(config)
