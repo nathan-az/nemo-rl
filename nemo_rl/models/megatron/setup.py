@@ -28,7 +28,11 @@ from typing import Any, Callable, Optional, TypeVar, cast
 import torch
 import yaml
 from megatron.bridge import AutoBridge
-from megatron.bridge.models.model_provider import ModelProviderMixin, get_model
+from megatron.bridge.models.model_provider import (
+    ModelProviderMixin,
+    build_distributed_models,
+    get_model,
+)
 from megatron.bridge.peft.lora import LoRA
 from megatron.bridge.training import fault_tolerance
 from megatron.bridge.training.checkpointing import (
@@ -56,6 +60,7 @@ from megatron.bridge.training.model_load_save import load_model_config
 from megatron.bridge.training.optim import setup_optimizer
 from megatron.bridge.training.setup import (
     _create_peft_pre_wrap_hook,
+    _register_pre_wrap_hook,
     _update_model_config_funcs,
 )
 from megatron.bridge.training.state import GlobalState, TrainState
@@ -76,6 +81,7 @@ from megatron.core.transformer.enums import AttnBackend, InferenceCudaGraphScope
 from megatron.core.transformer.module import Float16Module
 from megatron.core.transformer.transformer_config import TransformerConfig
 from megatron.core.utils import get_model_config
+from megatron.training.models.base import ModelConfig
 from transformers import PreTrainedTokenizerBase
 
 from nemo_rl.distributed.model_utils import patch_gpt_model_forward_for_linear_ce_fusion
@@ -1152,7 +1158,10 @@ def setup_model_config(
     if derive_provider_from_hf or model_overrides:
         model_cfg.finalize()
 
-    model_cfg.__post_init__()
+    # Builder-backed configs (e.g. Muse Spark) re-derive fields in finalize(), which
+    # ConfigContainer.validate() runs; __post_init__ only exists on providers.
+    if not isinstance(model_cfg, ModelConfig):
+        model_cfg.__post_init__()
 
     # Derive fp8_param_enabled once from the config dict so that load_main_params_from_ckpt
     # and _create_megatron_config both use the same canonical check (fp8 enabled AND fp8_param).
@@ -2528,6 +2537,40 @@ def build_inference_model(
     return inference_model
 
 
+def build_model(
+    megatron_cfg: ConfigContainer,
+    *,
+    pre_wrap_hook: list[Callable],
+    mixed_precision_wrapper: Any,
+    pg_collection: ProcessGroupCollection,
+    wrap_with_ddp: bool,
+) -> list[MegatronModule]:
+    """Build the distributed model from a provider or a builder-backed ModelConfig.
+
+    ``pre_wrap_hook`` replaces the config's registered hooks in both cases, as
+    Bridge's ``get_model(pre_wrap_hook=...)`` does for providers.
+    """
+    common = dict(
+        use_torch_fsdp2=megatron_cfg.dist.use_torch_fsdp2,
+        overlap_param_gather_with_optimizer_step=megatron_cfg.optimizer.overlap_param_gather_with_optimizer_step,
+        data_parallel_random_init=megatron_cfg.rng.data_parallel_random_init,
+        mixed_precision_wrapper=mixed_precision_wrapper,
+        wrap_with_ddp=wrap_with_ddp,
+    )
+    if isinstance(megatron_cfg.model, ModelConfig):
+        megatron_cfg.model.pre_wrap_hooks[:] = list(pre_wrap_hook)
+        return build_distributed_models(
+            megatron_cfg.model, pg_collection, ddp_config=megatron_cfg.ddp, **common
+        )
+    return get_model(
+        megatron_cfg.model,
+        megatron_cfg.ddp,
+        pre_wrap_hook=pre_wrap_hook,
+        pg_collection=pg_collection,
+        **common,
+    )
+
+
 def setup_model_and_optimizer(
     policy_cfg: PolicyConfig,
     megatron_cfg: ConfigContainer,
@@ -2650,6 +2693,8 @@ def setup_model_and_optimizer(
                 for layer in model_module.decoder.layers:
                     if hasattr(layer, "mlp") and hasattr(layer.mlp, "router"):
                         layer.mlp.router.weight.requires_grad = False
+            # Composed pre-wrap hooks pass each return value to the next hook.
+            return megatron_model
 
         mixed_precision_wrapper = MoEFloat16Module
         pre_wrap_hook.extend([freeze_moe_router])
@@ -2679,6 +2724,7 @@ def setup_model_and_optimizer(
                             f"freeze_config keys must match {type(model_module).__name__}.freeze() parameters."
                         )
                         raise
+            return megatron_model
 
         pre_wrap_hook.extend([apply_freeze])
 
@@ -2761,7 +2807,7 @@ def setup_model_and_optimizer(
 
     if megatron_cfg.peft is not None:
         pre_peft_hook = _create_peft_pre_wrap_hook(megatron_cfg, state)
-        megatron_cfg.model.register_pre_wrap_hook(pre_peft_hook)
+        _register_pre_wrap_hook(megatron_cfg.model, pre_peft_hook)
 
         def composed_peft_hook(model: list[MegatronModule]) -> list[MegatronModule]:
             model = pre_peft_hook(model)
@@ -2796,12 +2842,8 @@ def setup_model_and_optimizer(
         patch_gpt_model_forward_for_linear_ce_fusion(
             chunk_size=policy_cfg["megatron_cfg"]["fused_linear_logprobs_chunk_size"]
         )
-    model = get_model(
-        megatron_cfg.model,
-        megatron_cfg.ddp,
-        use_torch_fsdp2=megatron_cfg.dist.use_torch_fsdp2,
-        overlap_param_gather_with_optimizer_step=megatron_cfg.optimizer.overlap_param_gather_with_optimizer_step,
-        data_parallel_random_init=megatron_cfg.rng.data_parallel_random_init,
+    model = build_model(
+        megatron_cfg,
         pre_wrap_hook=pre_wrap_hook,
         mixed_precision_wrapper=mixed_precision_wrapper,
         pg_collection=pg_collection,
@@ -3055,7 +3097,7 @@ def setup_reference_model_state(
 
     if ref_megatron_cfg.peft is not None:
         pre_peft_hook = _create_peft_pre_wrap_hook(ref_megatron_cfg, ref_state)
-        ref_megatron_cfg.model.register_pre_wrap_hook(pre_peft_hook)
+        _register_pre_wrap_hook(ref_megatron_cfg.model, pre_peft_hook)
 
         def composed_peft_hook(model: list[MegatronModule]) -> list[MegatronModule]:
             model = pre_peft_hook(model)
@@ -3079,15 +3121,12 @@ def setup_reference_model_state(
             )
 
     try:
-        reference_model = get_model(
-            megatron_cfg.model,
-            megatron_cfg.ddp,
-            use_torch_fsdp2=megatron_cfg.dist.use_torch_fsdp2,
-            overlap_param_gather_with_optimizer_step=megatron_cfg.optimizer.overlap_param_gather_with_optimizer_step,
-            data_parallel_random_init=megatron_cfg.rng.data_parallel_random_init,
+        reference_model = build_model(
+            megatron_cfg,
             pre_wrap_hook=ref_pre_wrap_hooks,
             mixed_precision_wrapper=ref_mixed_precision_wrapper,
             pg_collection=ProcessGroupCollection.use_mpu_process_groups(),
+            wrap_with_ddp=True,
         )
 
         # If use_peft, the pretrained checkpoint weights are already loaded inside of the pre_wrap_hook
