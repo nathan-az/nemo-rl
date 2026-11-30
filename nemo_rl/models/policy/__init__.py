@@ -29,7 +29,7 @@ from nemo_rl.utils.checkpoint import PretrainedCheckpointConfig
 def _patch_transformers_tokenizer_class_set():
     """Undo the transformers block on deepseek_v3 tokenizers.
 
-    Root cause: transformers >=5.4 lists "deepseek_v3" in two internal
+    Root cause: transformers >=5.4,<5.22 lists "deepseek_v3" in two internal
     registries -- MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS (a set) and
     TOKENIZER_MAPPING_NAMES (a dict pinning it to "TokenizersBackend"). Together
     they force the fast tokenizer backend and suppress trust_remote_code, so
@@ -47,25 +47,18 @@ def _patch_transformers_tokenizer_class_set():
     both import from nemo_rl.models.policy) without polluting nemo_rl
     consumers that don't touch tokenizers.
     """
-    import transformers
-    from packaging.version import Version as PkgVersion
-
-    # Transformers 5.16.1 still ships both registry entries, so the patch remains
-    # load-bearing across the currently supported backend environments.
-    # TODO: remove this patch (and the assert below) once the deepseek_v3
-    # entries actually disappear upstream.
-    # https://github.com/NVIDIA-NeMo/RL/issues/2764
-    assert PkgVersion(transformers.__version__) < PkgVersion("5.20.0"), (
-        f"transformers {transformers.__version__} detected. "
-        "The deepseek_v3 tokenizer-blocklist patch was verified against <5.20. "
-        "Check if the upstream fix now applies and remove this patch if so."
-    )
-
     from transformers import AutoTokenizer
     from transformers.models.auto.tokenization_auto import (
         MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS,
         TOKENIZER_MAPPING_NAMES,
     )
+
+    # Transformers 5.22 dropped both deepseek_v3 entries; older versions in the
+    # supported backend environments still ship them.
+    # TODO: remove this patch once every backend environment is on >=5.22.
+    # https://github.com/NVIDIA-NeMo/RL/issues/2764
+    if "deepseek_v3" not in MODELS_WITH_INCORRECT_HUB_TOKENIZER_CLASS:
+        return
 
     _original_from_pretrained = AutoTokenizer.from_pretrained
 
