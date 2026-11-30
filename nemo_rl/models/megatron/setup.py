@@ -1328,6 +1328,31 @@ def _apply_parallelism_config(model_cfg: Any, config: PolicyConfig) -> None:
         assert not config["megatron_cfg"].get("use_fused_linear_logprobs", False), (
             "Context Parallelism is not supported with linear CE fusion loss, please set use_fused_linear_logprobs to false"
         )
+        _apply_cp_comm_type(model_cfg, config["megatron_cfg"].get("cp_comm_type"))
+
+
+def _apply_cp_comm_type(model_cfg: Any, cp_comm_type: str | list[str] | None) -> None:
+    """Set TE's context-parallel communication type, per layer when needed.
+
+    TE's ring (``p2p``) CP rejects sliding-window attention. With
+    ``cp_comm_type`` unset, sliding-window layers use ``all_gather`` and
+    full-attention layers keep ``p2p``.
+    """
+    if cp_comm_type is None and getattr(model_cfg, "window_size", None) is not None:
+        skip_freq = getattr(model_cfg, "window_attn_skip_freq", None)
+        if isinstance(skip_freq, (list, tuple)):
+            # In a window_attn_skip_freq list, 1 marks a sliding-window layer.
+            cp_comm_type = ["all_gather" if is_swa else "p2p" for is_swa in skip_freq]
+        else:
+            # An int (or None) mixes SWA and full layers in a fixed ratio;
+            # all_gather is valid for both.
+            cp_comm_type = "all_gather"
+    if cp_comm_type is not None:
+        model_cfg.cp_comm_type = (
+            list(cp_comm_type)
+            if isinstance(cp_comm_type, (list, tuple))
+            else cp_comm_type
+        )
 
 
 def _apply_multimodal_config(model_cfg: Any, config: PolicyConfig) -> None:

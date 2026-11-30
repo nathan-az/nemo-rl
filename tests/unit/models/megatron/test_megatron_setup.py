@@ -843,6 +843,43 @@ class TestApplyParallelismConfig:
 
         assert model_cfg.context_parallel_size == 4
 
+    @pytest.mark.parametrize(
+        ("window_size", "skip_freq", "cp_comm_type", "expected"),
+        [
+            # Full attention only: TE's default stays in place.
+            (None, None, None, "unset"),
+            # Per-layer pattern: 1 marks a sliding-window layer.
+            ((128, 0), [1, 0, 1], None, ["all_gather", "p2p", "all_gather"]),
+            # Fixed ratio: all_gather is valid for both layer kinds.
+            ((128, 0), 4, None, "all_gather"),
+            # An explicit setting always wins.
+            ((128, 0), [1, 0], "a2a", "a2a"),
+            (None, None, ["p2p", "a2a"], ["p2p", "a2a"]),
+        ],
+    )
+    def test_cp_comm_type(self, window_size, skip_freq, cp_comm_type, expected):
+        from nemo_rl.models.megatron.setup import _apply_parallelism_config
+
+        model_cfg = SimpleNamespace(
+            window_size=window_size, window_attn_skip_freq=skip_freq
+        )
+        config = {
+            "megatron_cfg": {
+                "tensor_model_parallel_size": 1,
+                "pipeline_model_parallel_size": 1,
+                "num_layers_in_first_pipeline_stage": None,
+                "num_layers_in_last_pipeline_stage": None,
+                "sequence_parallel": False,
+                "context_parallel_size": 2,
+                "cp_comm_type": cp_comm_type,
+            },
+            "sequence_packing": {"enabled": True},
+        }
+
+        _apply_parallelism_config(model_cfg, config)
+
+        assert getattr(model_cfg, "cp_comm_type", "unset") == expected
+
 
 @pytest.mark.mcore
 class TestApplyMultimodalConfig:

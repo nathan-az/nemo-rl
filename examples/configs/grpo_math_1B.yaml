@@ -285,6 +285,8 @@ policy:
     num_layers_in_first_pipeline_stage: null
     num_layers_in_last_pipeline_stage: null
     context_parallel_size: 1
+    # TE context-parallel comm type (p2p, all_gather, a2a, a2a+p2p) or one per layer. null: all_gather on sliding-window layers, p2p elsewhere.
+    cp_comm_type: null
     pipeline_dtype: ${policy.precision}
     sequence_parallel: false
     freeze_moe_router: true
