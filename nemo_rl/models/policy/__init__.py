@@ -459,6 +459,9 @@ class MegatronConfig(TypedDict):
     num_layers_in_first_pipeline_stage: int | None
     num_layers_in_last_pipeline_stage: int | None
     context_parallel_size: int
+    # TE CP communication ("p2p", "all_gather", "a2a", "a2a+p2p"), or one per
+    # layer. None uses all_gather on sliding-window layers and p2p elsewhere.
+    cp_comm_type: NotRequired[str | list[str] | None]
     # Nemotron Omni RADIO/provider booleans. Omit any field to retain the model
     # provider's checkpoint/default value.
     radio_force_eval_mode: NotRequired[bool]
