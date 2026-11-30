@@ -1215,7 +1215,36 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
     def configure_mtp_drafter_weight_source(self, weights_from_refit: bool) -> None:
         """Record whether the trainer owns and refreshes the MTP weights."""
+        if weights_from_refit and self._mtp_drafter_has_own_checkpoint():
+            raise ValueError(
+                "The trainer co-trains an MTP head (policy.megatron_cfg.mtp_num_layers "
+                "> 0), but vLLM loaded the MTP drafter from its own checkpoint "
+                f"{self._draft_model_path()!r}, so the co-trained head would never "
+                "reach it. Remove policy.generation.vllm_kwargs.speculative_config.model "
+                "to draft with the co-trained head, or set mtp_num_layers=0 to use the "
+                "separate drafter."
+            )
         self._mtp_drafter_weights_from_refit = weights_from_refit
+
+    def _draft_model_path(self) -> Optional[str]:
+        spec_config = getattr(self.model_runner.vllm_config, "speculative_config", None)
+        draft_model_config = getattr(spec_config, "draft_model_config", None)
+        return getattr(draft_model_config, "model", None)
+
+    def _mtp_drafter_has_own_checkpoint(self) -> bool:
+        """Whether vLLM loaded the drafter from a checkpoint other than the target's.
+
+        vLLM points an in-checkpoint MTP drafter at the target's ``model_weights``
+        when set (runai_streamer rewrites ``model`` to a local cache dir), else at
+        its ``model``, so either target path means the same checkpoint.
+        """
+        draft_path = self._draft_model_path()
+        target_config = getattr(self.model_runner.vllm_config, "model_config", None)
+        target_paths = {
+            getattr(target_config, "model", None),
+            getattr(target_config, "model_weights", None),
+        } - {None, ""}
+        return bool(draft_path and target_paths and draft_path not in target_paths)
 
     def _load_draft_weights(
         self,
@@ -1278,12 +1307,17 @@ class VllmInternalWorkerExtension(RefitBuilderInterface):
 
         Returns False when the MTP weights were instead loaded once from disk
         (see ``load_mtp_weights_from_disk``) — the path used when the trainer
-        does not co-train the MTP layer — to avoid clobbering and re-processing
-        those static weights.
+        does not co-train the MTP layer — or when vLLM loaded the drafter from
+        its own checkpoint, to avoid clobbering and re-processing those static
+        weights.
         """
         if not self._mtp_drafter_weights_from_refit:
             return False
         if self._speculative_method() not in ("deepseek_mtp", "mtp"):
+            return False
+        # vLLM also normalizes some drafters that ship as separate checkpoints to
+        # "mtp"; the policy stream holds none of their weights.
+        if self._mtp_drafter_has_own_checkpoint():
             return False
         if self._get_drafter_model() is None:
             # Silently skipping here is how vLLM 0.29's runner rename went
